@@ -8,5 +8,18 @@ pub mod allowlist;
 pub mod facility;
 pub mod guardians;
 pub mod loss_event;
+pub mod ttl;
 pub mod version;
 pub mod withdrawal_queue;
+
+pub use version::version;
+
+#[cfg(test)]
+mod tests {
+    use super::version;
+
+    #[test]
+    fn version_accessor_matches_constant() {
+        assert_eq!(version::version(), version::VERSION);
+    }
+}
