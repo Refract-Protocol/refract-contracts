@@ -36,7 +36,7 @@ deployments.local.json
 # Attestations produced by scripts/verify_build.sh (build artefacts, not source)
 /attestations/
 
-# Python bytecode (scripts/)
+# Python bytecode and test artefacts (scripts/)
 __pycache__/
 *.pyc
 *.pyo
