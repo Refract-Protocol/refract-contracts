@@ -138,6 +138,9 @@
 //   cargo xtask budget-check --update  — re-measure and rewrite the ceilings
 //                                        (measured + headroom_pct), keeping
 //                                        each entry's rationale
+//
+// Running `cargo xtask` with no arguments prints the task list below and
+// exits non-zero (issue #527).
 // =============================================================================
 
 // clippy.toml bans unwrap/expect for on-chain contract code; this is a host
@@ -196,10 +199,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!(
-                "usage: cargo xtask <authz-matrix | budget-check [--update] | \
-                 backstop|bounty|grants|treasury <subcommand> [options]>"
-            );
+            print_usage();
             process::exit(2);
         }
     }
