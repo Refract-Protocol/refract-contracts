@@ -138,8 +138,9 @@
 //   cargo xtask budget-check --update  — re-measure and rewrite the ceilings
 //                                        (measured + headroom_pct), keeping
 //                                        each entry's rationale
-//   cargo xtask operator --help        — list the operator subcommands with
-//                                        one-line descriptions (issue #523)
+//
+// Running `cargo xtask` with no arguments prints the task list below and
+// exits non-zero (issue #527).
 // =============================================================================
 
 // clippy.toml bans unwrap/expect for on-chain contract code; this is a host
@@ -147,7 +148,9 @@
 #![allow(clippy::disallowed_methods)]
 
 pub mod operator;
+pub mod legacy_migration;
 
+use operator::OperatorError;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -162,40 +165,338 @@ const BUDGET_CRATES: &[&str] = &[
     "refract-treasury",
 ];
 
+/// Plain-text, one-task-per-line list for `cargo xtask` with no arguments.
+fn top_level_help() -> &'static str {
+    "Available tasks (cargo xtask <task> [options]):\n\
+     authz-matrix - Check that every state-mutating entrypoint has an authorization test.\n\
+     budget-check - Compare measured resource usage with resource_budgets.json.\n\
+     operator - Run a backstop, bounty, grants or treasury operator subcommand.\n\
+     backstop - Run a backstop operator subcommand (operator backstop ...).\n\
+     bounty - Run a bounty operator subcommand (operator bounty ...).\n\
+     grants - Run a grants operator subcommand (operator grants ...).\n\
+     treasury - Run a treasury operator subcommand (operator treasury ...).\n"
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        None => {
+            print!("{}", top_level_help());
+            process::exit(2);
+        }
+        Some("--help" | "-h" | "help") => print!("{}", top_level_help()),
         Some("authz-matrix") => authz_matrix(),
         Some("budget-check") => budget_check(args.iter().any(|a| a == "--update")),
-        Some("operator" | "backstop" | "bounty" | "grants" | "treasury") => run_operator(&args),
-        Some("-h" | "--help") => print_help(),
+        Some(domain @ ("operator" | "backstop" | "bounty" | "grants" | "treasury")) => {
+            if args
+                .iter()
+                .any(|a| a == "--help" || a == "-h" || a == "help")
+            {
+                let (given_domain, action) = operator_help_filter(&args, domain);
+                print!("{}", operator::help_text(given_domain, action));
+            } else {
+                run_operator(&args);
+            }
+        }
         _ => {
-            eprintln!(
-                "usage: cargo xtask <authz-matrix | budget-check [--update] | \
-                 backstop|bounty|grants|treasury <subcommand> [options]>"
-            );
+            print_usage();
             process::exit(2);
         }
     }
 }
 
-/// Print top-level `xtask` help, including the operator subcommand listing.
-fn print_help() {
-    println!("xtask — operator and CI helper tasks for refract-contracts\n");
-    println!("USAGE:");
-    println!("    cargo xtask <COMMAND> [OPTIONS]\n");
-    println!("COMMANDS:");
-    println!("    authz-matrix        Verify every state-mutating entrypoint has an authz test");
-    println!("    budget-check        Run resource benchmarks and check against resource_budgets.json");
-    println!("    operator            Operator subcommands (see `cargo xtask operator --help`)");
-    println!("    backstop            Alias for `operator backstop`");
-    println!("    bounty              Alias for `operator bounty`");
-    println!("    grants              Alias for `operator grants`");
-    println!("    treasury            Alias for `operator treasury`");
-    println!("    -h, --help          Print this help message\n");
-    println!("Run `cargo xtask operator --help` to list the operator subcommands.");
+/// Resolve which subcommand a `--help` invocation is asking about.
+fn operator_help_filter<'a>(
+    args: &'a [String],
+    domain: &'a str,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let slices = if domain == "operator" {
+        &args[1..]
+    } else {
+        args
+    };
+    let given_domain = slices
+        .first()
+        .map(String::as_str)
+        .filter(|s| *s != "help" && *s != "--help" && *s != "-h");
+    let action = slices
+        .get(1)
+        .map(String::as_str)
+        .filter(|s| *s != "help" && *s != "--help" && *s != "-h");
+    (given_domain, action)
 }
 
 fn run_operator(args: &[String]) {
+    let label = operator::command_label(args);
+    let (cmd, custom_dir, json_output) =
+        operator::parse_operator_args(args).unwrap_or_else(|e| fatal_operator(&label, &e));
+    let deployments_dir = custom_dir.unwrap_or_else(|| repo_root().join("deployments"));
+    let plan =
+        operator::build_plan(&cmd, &deployments_dir).unwrap_or_else(|e| fatal_operator(&label, &e));
+    let output =
+        operator::execute_plan(&plan, json_output).unwrap_or_else(|e| fatal_operator(&label, &e));
+    print!("{output}");
+    // Machine-readable output stays parseable; human output always ends with
+    // one confirmation line so a screen reader can tell the run finished.
+    if !json_output {
+        let outcome = if plan.dry_run {
+            "dry run completed"
+        } else {
+            "completed successfully"
+        };
+        println!("{label}: {outcome}");
+    }
+}
 
-/* … truncated 7068 chars — edit only what you need near the top … */
+/// Report the error's own Display text, prefixed with the subcommand name.
+fn fatal_operator(label: &str, error: &OperatorError) -> ! {
+    eprintln!("{}", operator::described_error(label, error));
+    process::exit(1);
+}
+
+fn authz_matrix() {
+    // TODO (#133): implement following the specification above.
+    eprintln!("TODO: implement authz-matrix verifier (see issue #133)");
+}
+
+// ── budget-check ─────────────────────────────────────────────────────────────
+
+type Measurements = BTreeMap<(String, String), (u64, u64)>;
+
+fn budget_check(update: bool) {
+    let root = repo_root();
+    let path = root.join("resource_budgets.json");
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| fatal(&format!("cannot read {}: {e}", path.display())));
+    let mut doc: Value =
+        serde_json::from_str(&raw).unwrap_or_else(|e| fatal(&format!("invalid JSON: {e}")));
+    let headroom = doc["headroom_pct"].as_u64().unwrap_or(20);
+
+    let measured = measure(&root);
+    if measured.is_empty() {
+        fatal("no BUDGET lines captured — did the budget_* tests run?");
+    }
+
+    if update {
+        let contracts = doc["contracts"]
+            .as_object_mut()
+            .unwrap_or_else(|| fatal("`contracts` must be an object"));
+        for ((contract, ep), (cpu, mem)) in &measured {
+            let entries = contracts
+                .entry(contract.clone())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .unwrap();
+            let entry = entries
+                .entry(ep.clone())
+                .or_insert_with(|| json!({ "rationale": "TODO: explain this ceiling" }));
+            entry["cpu_insns"] = json!(ceiling(*cpu, headroom, 1_000));
+            entry["mem_bytes"] = json!(ceiling(*mem, headroom, 1_024));
+        }
+        let out = serde_json::to_string_pretty(&doc).unwrap() + "\n";
+        std::fs::write(&path, out).unwrap_or_else(|e| fatal(&e.to_string()));
+        println!(
+            "Updated {} ({} entrypoints)",
+            path.display(),
+            measured.len()
+        );
+        return;
+    }
+
+    let (report, failures) = compare(&doc, &measured);
+    println!("{report}");
+    if let Ok(summary) = std::env::var("GITHUB_STEP_SUMMARY") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(summary) {
+            let _ = writeln!(f, "{report}");
+        }
+    }
+    if failures > 0 {
+        eprintln!("error: {failures} entrypoint(s) over budget or missing a budget/measurement");
+        eprintln!("If the increase is intended, run `cargo xtask budget-check --update` and justify it in the PR.");
+        process::exit(1);
+    }
+    println!("All {} entrypoints within budget.", measured.len());
+}
+
+/// `value * (100 + headroom) / 100`, rounded up to a multiple of `step`.
+fn ceiling(value: u64, headroom: u64, step: u64) -> u64 {
+    let raw = value * (100 + headroom) / 100;
+    raw.div_ceil(step) * step
+}
+
+/// Build a markdown diff table and count failures.
+fn compare(doc: &Value, measured: &Measurements) -> (String, usize) {
+    let mut out = String::from(
+        "## Soroban resource budgets\n\n\
+         | Contract | Entrypoint | CPU insns | CPU ceiling | CPU used | Mem bytes | Mem ceiling | Mem used | Status |\n\
+         |---|---|---:|---:|---:|---:|---:|---:|---|\n",
+    );
+    let mut failures = 0;
+    let empty = Map::new();
+    let contracts = doc["contracts"].as_object().unwrap_or(&empty);
+
+    for ((contract, ep), (cpu, mem)) in measured {
+        let budget = contracts.get(contract).and_then(|c| c.get(ep));
+        let Some(b) = budget else {
+            failures += 1;
+            let _ = writeln!(
+                out,
+                "| {contract} | {ep} | {cpu} | — | — | {mem} | — | — | ❌ no budget |"
+            );
+            continue;
+        };
+        let cpu_max = b["cpu_insns"].as_u64().unwrap_or(0);
+        let mem_max = b["mem_bytes"].as_u64().unwrap_or(0);
+        let ok = *cpu <= cpu_max && *mem <= mem_max;
+        if !ok {
+            failures += 1;
+        }
+        let _ = writeln!(
+            out,
+            "| {contract} | {ep} | {cpu} | {cpu_max} | {} | {mem} | {mem_max} | {} | {} |",
+            pct(*cpu, cpu_max),
+            pct(*mem, mem_max),
+            if ok { "✅" } else { "❌ over budget" }
+        );
+    }
+    // Budgets with no measurement mean an entrypoint lost its benchmark.
+    for (contract, entries) in contracts {
+        for ep in entries.as_object().map(|m| m.keys()).into_iter().flatten() {
+            if !measured.contains_key(&(contract.clone(), ep.clone())) {
+                failures += 1;
+                let _ = writeln!(
+                    out,
+                    "| {contract} | {ep} | — | — | — | — | — | — | ❌ not measured |"
+                );
+            }
+        }
+    }
+    (out, failures)
+}
+
+fn pct(v: u64, max: u64) -> String {
+    if max == 0 {
+        "—".into()
+    } else {
+        format!("{:.0}%", v as f64 * 100.0 / max as f64)
+    }
+}
+
+/// Run every `budget_*` test and collect the `BUDGET` lines they print.
+fn measure(root: &PathBuf) -> Measurements {
+    let mut out = Measurements::new();
+    for krate in BUDGET_CRATES {
+        eprintln!("measuring {krate} …");
+        let output = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+            .args([
+                "test",
+                "-p",
+                krate,
+                "--lib",
+                "budget_",
+                "--",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .current_dir(root)
+            .output()
+            .unwrap_or_else(|e| fatal(&format!("failed to run cargo test: {e}")));
+        if !output.status.success() {
+            eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+            fatal(&format!("budget tests failed for {krate}"));
+        }
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            // libtest may print the test name on the same line, so search
+            // for the marker rather than requiring it at the start.
+            let Some(idx) = line.find("BUDGET ") else {
+                continue;
+            };
+            let f: Vec<&str> = line[idx + 7..].split_whitespace().collect();
+            if let [contract, ep, cpu, mem, ..] = f[..] {
+                if let (Ok(cpu), Ok(mem)) = (cpu.parse(), mem.parse()) {
+                    out.insert((contract.to_string(), ep.to_string()), (cpu, mem));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn repo_root() -> PathBuf {
+    // Start one level above CARGO_MANIFEST_DIR (which is xtask/) because the
+    // workspace root is the parent of the xtask crate, not xtask itself.
+    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let start = xtask_dir
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or(xtask_dir.clone());
+    find_workspace_root(start).unwrap_or_else(|e| fatal(&e))
+}
+
+/// Walk up from `start` until a directory containing `Cargo.toml` is found.
+/// Returns an error message naming the path that was searched if no root is
+/// found, so a contributor running `cargo xtask` from an unexpected location
+/// sees a clear message rather than a panic backtrace.
+pub fn find_workspace_root(start: PathBuf) -> Result<PathBuf, String> {
+    let mut dir = start.as_path();
+    loop {
+        if dir.join("Cargo.toml").exists() {
+            return Ok(dir.to_path_buf());
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent,
+            None => {
+                return Err(format!(
+                    "workspace root not found: no Cargo.toml found above '{}'",
+                    start.display()
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_workspace_root;
+    use std::path::PathBuf;
+
+    #[test]
+    fn find_workspace_root_errors_on_path_without_cargo_toml() {
+        // Use a temp directory guaranteed to have no Cargo.toml.
+        let tmp = std::env::temp_dir().join("xtask_test_no_manifest");
+        let _ = std::fs::create_dir_all(&tmp);
+        let result = find_workspace_root(tmp.clone());
+        assert!(
+            result.is_err(),
+            "expected Err for path without Cargo.toml, got Ok"
+        );
+        let msg = result.unwrap_err();
+        assert!(
+            msg.contains("workspace root not found"),
+            "error message should name the problem; got: {msg}"
+        );
+        assert!(
+            msg.contains(&tmp.display().to_string()),
+            "error message should include the searched path; got: {msg}"
+        );
+    }
+
+    #[test]
+    fn find_workspace_root_succeeds_from_xtask_dir() {
+        // CARGO_MANIFEST_DIR points into the workspace, so the root is a parent.
+        let start = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let result = find_workspace_root(start);
+        assert!(result.is_ok(), "expected Ok from workspace dir, got: {:?}", result);
+        let root = result.unwrap();
+        assert!(
+            root.join("Cargo.toml").exists(),
+            "returned root {root:?} has no Cargo.toml"
+        );
+    }
+}
+
+fn fatal(msg: &str) -> ! {
+    eprintln!("error: {msg}");
+    process::exit(1);
+}

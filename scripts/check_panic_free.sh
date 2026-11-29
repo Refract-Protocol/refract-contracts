@@ -10,11 +10,31 @@
 
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ALLOWLIST="$ROOT_DIR/scripts/panic_free_allowlist.txt"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ALLOWLIST="$ROOT/scripts/panic_free_allowlist.txt"
 
-# Patterns that are forbidden in non-test code.
-PATTERN='unwrap\(\)|expect\(|panic!'
+# The allowlist is required: without it every scanned violation would be
+# treated as new and the gate would vacuously pass on an empty result.
+# A missing file is always a configuration error, not a clean tree.
+if [ ! -f "$ALLOWLIST" ]; then
+  echo "error: allowlist file not found: $ALLOWLIST" >&2
+  exit 1
+fi
+CRATES=(backstop bounty grants treasury)
+PATTERN='panic!|\.unwrap\(\)|\.expect\('
+
+# Fail closed: if the allowlist is missing or unreadable the gate cannot run.
+if [[ ! -f "$ALLOWLIST" ]]; then
+  echo "panic-free gate: allowlist not found: $ALLOWLIST" >&2
+  exit 1
+fi
+if [[ ! -r "$ALLOWLIST" ]]; then
+  echo "panic-free gate: allowlist not readable: $ALLOWLIST" >&2
+  exit 1
+fi
+
+found="$(mktemp)"
+trap 'rm -f "$found"' EXIT
 
 # Directories to scan (relative to the repo root).
 SCAN_DIRS=(backstop bounty grants treasury)
