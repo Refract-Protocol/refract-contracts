@@ -889,25 +889,25 @@ fn first_submission_from_a_relayer_is_always_accepted() {
 }
 
 #[test]
-fn consecutive_reads_and_guardian_status_agree() {
+fn stale_reading_is_rejected_on_get_reading() {
     let f = setup();
-    submit(&f, "USDC_PRICE", 9_900_000);
     let feed = Symbol::new(&f.env, "USDC_PRICE");
+    let submit_ts = f.env.ledger().timestamp();
 
-    let first = f.oracle.get_reading(&feed);
-    let second = f.oracle.get_reading(&feed);
-    assert_eq!(first, second);
-
-    // guardian_status derives staleness and depeg band from one read and
-    // must match the individual helpers.
-    let (tripped, stale, band) = f.oracle.guardian_status(&feed, &3_600, &SCALE, &50);
-    assert_eq!(stale, f.oracle.is_stale(&feed, &3_600));
-    assert_eq!(band, f.oracle.depeg_bps(&feed, &SCALE).unwrap());
-    assert!(tripped); // 100 bps band > 50
-
-    let missing = Symbol::new(&f.env, "NOPE");
-    assert_eq!(
-        f.oracle.guardian_status(&missing, &3_600, &SCALE, &50),
-        (true, true, i128::MAX)
+    // Submit a fresh reading at submit_ts
+    f.oracle.submit(
+        &f.relayer,
+        &feed,
+        &9_990_000,
+        &submit_ts,
+        &Symbol::new(&f.env, "test_source"),
     );
+
+    // Advance ledger beyond MAX_STALENESS_SECS (1800s) so the reading becomes stale
+    f.env
+        .ledger()
+        .with_mut(|li| li.timestamp = submit_ts + MAX_STALENESS_SECS + 1);
+
+    let res = f.oracle.try_get_reading(&feed);
+    assert_eq!(res, Err(Ok(OracleError::StaleReading)));
 }

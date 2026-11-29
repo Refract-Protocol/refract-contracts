@@ -776,13 +776,7 @@ impl RefractOracle {
             .persistent()
             .get(&DataKey::Reading(feed_id))
             .ok_or(OracleError::FeedNotFound)?;
-
-        let ledger_time = env.ledger().timestamp();
-        let age = ledger_time.saturating_sub(reading.timestamp);
-        if age > MAX_STALENESS_SECS {
-            return Err(OracleError::StaleReading);
-        }
-
+        Self::check_fresh(&env, &reading)?;
         Ok(reading)
     }
 
@@ -912,18 +906,15 @@ impl RefractOracle {
 
     // ─── Internal helpers ─────────────────────────────────────────────────
 
-    /// Absolute deviation of `value` from `peg_price` in basis points.
-    /// Caller guarantees nothing; returns `None` when `peg_price <= 0`.
-    fn band_bps(value: i128, peg_price: i128) -> Option<i128> {
-        if peg_price <= 0 {
-            return None;
+    /// Check that an already-read `OracleReading` is not stale.
+    /// Returns `Err(OracleError::StaleReading)` if the reading's timestamp is
+    /// older than [`MAX_STALENESS_SECS`] relative to the current ledger time.
+    fn check_fresh(env: &Env, reading: &OracleReading) -> Result<(), OracleError> {
+        let age = env.ledger().timestamp().saturating_sub(reading.timestamp);
+        if age > MAX_STALENESS_SECS {
+            return Err(OracleError::StaleReading);
         }
-        let diff = if value >= peg_price {
-            value.checked_sub(peg_price)?
-        } else {
-            peg_price.checked_sub(value)?
-        };
-        diff.checked_mul(10_000)?.checked_div(peg_price)
+        Ok(())
     }
 
     fn require_admin(env: &Env) -> Result<(), OracleError> {
