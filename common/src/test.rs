@@ -39,14 +39,11 @@ fn setup() -> Setup {
 }
 
 #[test]
-fn registry_contains_returns_false_for_missing_key() {
+fn registry_contains_missing_key_is_false() {
     let env = Env::default();
-    let host = env.register_contract(None, Host);
-    env.as_contract(&host, || {
-        let missing: u32 = 42;
-        assert!(!registry::contains(&env, &missing));
-        assert_eq!(registry::get::<u32, u32>(&env, &missing), None);
-    });
+    // Unset key: `contains` must return false without panicking.
+    assert!(!registry::contains(&env, 42));
+    assert!(registry::get(&env, 42).is_none());
 }
 
 #[test]
@@ -255,6 +252,7 @@ fn failure_emits_event() {
     let s = setup();
     let to = Address::generate(&s.env);
     s.mock.set_mode(&to, &MockMode::Frozen);
+
     s.env.as_contract(&s.host, || {
         payout::pay(&s.env, &s.token, &to, 10, 0);
     });
