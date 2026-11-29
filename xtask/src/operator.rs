@@ -1549,18 +1549,31 @@ pub fn execute_plan(plan: &OperatorPlan, json_output: bool) -> Result<String, Op
             .args(step.to_stellar_args())
             .output()
             .map_err(|e| {
-                OperatorError::ExecutionFailed(format!(
-                    "failed to invoke `{stellar_bin}` (pass `--dry-run` to preview commands): {e}"
-                ))
+                let msg = format!(
+                    "{} {}: failed to invoke `{stellar_bin}` (pass `--dry-run` to preview commands): {e}",
+                    plan.domain, plan.action
+                );
+                use std::io::Write;
+                let _ = std::io::stderr().write_all(msg.as_bytes());
+                OperatorError::ExecutionFailed(msg)
             })?;
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         if !output.status.success() {
-            return Err(OperatorError::ExecutionFailed(format!(
-                "`{}` failed: {stderr}",
-                step.function
-            )));
+            let msg = format!(
+                "{} {}: `{}` failed: {stderr}",
+                plan.domain, plan.action, step.function
+            );
+            use std::io::Write;
+            let _ = std::io::stderr().write_all((msg.clone() + "\n").as_bytes());
+            return Err(OperatorError::ExecutionFailed(msg));
         }
+        // Print per-step confirmation to stdout so screen readers and log scrapers
+        // can track progress without parsing the final summary.
+        println!(
+            "{} {}: {} completed (contract: {})",
+            plan.domain, plan.action, step.function, step.contract_id
+        );
         results.push(json!({
             "step": step.description,
             "function": step.function,
@@ -1576,10 +1589,11 @@ pub fn execute_plan(plan: &OperatorPlan, json_output: bool) -> Result<String, Op
         .unwrap_or_default())
     } else {
         let mut out = format!(
-            "Executed {} {} on {}:\n",
+            "{} {} on {} completed successfully ({} step(s)):\n",
             plan.domain,
             plan.action,
-            plan.network.as_str()
+            plan.network.as_str(),
+            results.len(),
         );
         for item in &results {
             out.push_str(&format!(
