@@ -9,6 +9,12 @@
 /// A staker's handle.
 pub type StakerId = u64;
 
+/// Maximum number of requests settled by one queue drain.
+///
+/// Keeping this bound means callers can make progress on the head of a large
+/// queue without loading or mutating every later request in the same call.
+pub const MAX_FILL_BATCH: usize = 16;
+
 /// One queued withdrawal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -38,6 +44,8 @@ pub enum QueueError {
     NotOwner,
     /// An intermediate value did not fit in an i128.
     Overflow,
+    /// The queue was empty, so there was nothing to fill.
+    EmptyBatch,
 }
 
 /// Withdrawal requests in the order they were made.
@@ -45,6 +53,9 @@ pub enum QueueError {
 pub struct WithdrawalQueue {
     next_id: u64,
     requests: Vec<Request>,
+    /// Cached sum of pending shares. Maintaining it at mutation time avoids a
+    /// full-queue read solely to calculate a proportional fill.
+    total_requested: i128,
 }
 
 impl WithdrawalQueue {
@@ -59,13 +70,19 @@ impl WithdrawalQueue {
             return Err(QueueError::InvalidShares);
         }
         let id = self.next_id;
-        self.next_id = self.next_id.checked_add(1).ok_or(QueueError::Overflow)?;
+        let next_id = self.next_id.checked_add(1).ok_or(QueueError::Overflow)?;
+        let next_total = self
+            .total_requested
+            .checked_add(shares)
+            .ok_or(QueueError::Overflow)?;
         self.requests.push(Request {
             id,
             staker,
             shares,
             requested_at: now,
         });
+        self.next_id = next_id;
+        self.total_requested = next_total;
         Ok(id)
     }
 
@@ -76,9 +93,7 @@ impl WithdrawalQueue {
 
     /// Total shares still waiting across the queue.
     pub fn total_requested(&self) -> i128 {
-        self.requests
-            .iter()
-            .fold(0i128, |total, request| total.saturating_add(request.shares))
+        self.total_requested
     }
 
     /// Withdraws a queued request. Only the staker who made it may cancel it.
@@ -91,37 +106,92 @@ impl WithdrawalQueue {
         if self.requests[index].staker != staker {
             return Err(QueueError::NotOwner);
         }
-        self.requests.remove(index);
+        let request = self.requests.remove(index);
+        self.total_requested = self
+            .total_requested
+            .checked_sub(request.shares)
+            .ok_or(QueueError::Overflow)?;
         Ok(())
+    }
+
+    /// Processes the head of the queue by calling `payout` with the entry.
+    ///
+    /// If `payout` returns `Ok(())`, the entry is removed from the queue.
+    /// If `payout` returns `Err(e)`, the entry remains queued so it can be
+    /// retried, and the error is returned to the caller — it is never silently
+    /// discarded.
+    ///
+    /// Issue #580: previously the entry was removed before the payout result
+    /// was checked, so a failing payout caused the claimant's funds to be lost
+    /// from the queue with no record of the failure.
+    pub fn process_head<E, F>(&mut self, payout: F) -> Option<Result<Fill, E>>
+    where
+        F: FnOnce(&Request) -> Result<(), E>,
+    {
+        let head = self.requests.first()?;
+        let fill = Fill {
+            id: head.id,
+            shares: head.shares,
+        };
+        match payout(head) {
+            Ok(()) => {
+                self.requests.remove(0);
+                Some(Ok(fill))
+            }
+            Err(e) => {
+                // Entry stays queued — do not remove it.
+                Some(Err(e))
+            }
+        }
     }
 
     /// Fills the queue from `available` shares' worth of capital.
     ///
-    /// If `available` covers the whole queue, every request is filled in full
-    /// and the queue empties. Otherwise each request is filled by
+    /// At most [`MAX_FILL_BATCH`] oldest requests are processed per call. If
+    /// `available` covers the whole queue, the processed head batch is filled
+    /// in full. Otherwise each request in that batch is filled by
     /// `shares * available / total_requested`, rounded down, and the rest stays
     /// queued. Rounding down means the fills never add up to more than
     /// `available`. Returns the fills made in this round.
+    ///
+    /// An empty queue is rejected with [`QueueError::EmptyBatch`] rather than
+    /// treated as a successful no-op, so caller bugs surface instead of
+    /// silently wasting a ledger write.
     pub fn fill_pro_rata(&mut self, available: i128) -> Result<Vec<Fill>, QueueError> {
+        if self.requests.is_empty() {
+            return Err(QueueError::EmptyBatch);
+        }
+
         let total = self.total_requested();
         if available <= 0 || total == 0 {
             return Ok(Vec::new());
         }
 
+        let batch_len = self.requests.len().min(MAX_FILL_BATCH);
         if available >= total {
+            let drained_total = self
+                .requests
+                .iter()
+                .take(batch_len)
+                .try_fold(0i128, |sum, request| sum.checked_add(request.shares))
+                .ok_or(QueueError::Overflow)?;
             let fills = self
                 .requests
-                .drain(..)
+                .drain(..batch_len)
                 .map(|request| Fill {
                     id: request.id,
                     shares: request.shares,
                 })
                 .collect();
+            self.total_requested = self
+                .total_requested
+                .checked_sub(drained_total)
+                .ok_or(QueueError::Overflow)?;
             return Ok(fills);
         }
 
         let mut fills = Vec::new();
-        for request in self.requests.iter_mut() {
+        for request in self.requests.iter_mut().take(batch_len) {
             let share = request
                 .shares
                 .checked_mul(available)
@@ -133,6 +203,10 @@ impl WithdrawalQueue {
                     shares: share,
                 });
                 request.shares -= share;
+                self.total_requested = self
+                    .total_requested
+                    .checked_sub(share)
+                    .ok_or(QueueError::Overflow)?;
             }
         }
         Ok(fills)
@@ -162,6 +236,14 @@ mod tests {
         assert_eq!(queue.cancel(id, BOB), Err(QueueError::NotOwner));
         assert_eq!(queue.cancel(99, ALICE), Err(QueueError::NotFound));
         queue.cancel(id, ALICE).unwrap();
+        assert!(queue.pending().is_empty());
+    }
+
+    #[test]
+    fn empty_batch_is_rejected() {
+        let mut queue = WithdrawalQueue::new();
+        assert_eq!(queue.fill_pro_rata(1_000), Err(QueueError::EmptyBatch));
+        assert_eq!(queue.fill_pro_rata(0), Err(QueueError::EmptyBatch));
         assert!(queue.pending().is_empty());
     }
 
@@ -222,5 +304,49 @@ mod tests {
         queue.request(ALICE, 100, 0).unwrap();
         assert!(queue.fill_pro_rata(0).unwrap().is_empty());
         assert_eq!(queue.total_requested(), 100);
+    }
+
+    #[test]
+    fn process_head_keeps_entry_when_payout_fails() {
+        // Issue #580: when the payout call fails, the queue entry must remain
+        // so the claimant's funds are not lost.
+        let mut queue = WithdrawalQueue::new();
+        queue.request(ALICE, 100, 0).unwrap();
+        queue.request(BOB, 200, 1).unwrap();
+
+        // Simulate a failing payout for the head entry.
+        let result = queue.process_head(|_req| Err("transfer rejected"));
+        assert!(result.is_some(), "expected Some result for non-empty queue");
+        assert!(result.unwrap().is_err(), "expected Err from failing payout");
+
+        // Entry must still be present — funds must not be lost.
+        assert_eq!(queue.pending().len(), 2, "entry was removed despite payout failure");
+        assert_eq!(queue.pending()[0].staker, ALICE);
+        assert_eq!(queue.pending()[0].shares, 100);
+    }
+
+    #[test]
+    fn process_head_removes_entry_only_on_success() {
+        let mut queue = WithdrawalQueue::new();
+        queue.request(ALICE, 100, 0).unwrap();
+        queue.request(BOB, 200, 1).unwrap();
+
+        // Successful payout for the head entry.
+        let result = queue.process_head(|_req| Ok::<(), &str>(()));
+        assert!(result.is_some());
+        let fill = result.unwrap().unwrap();
+        assert_eq!(fill.id, 0);
+        assert_eq!(fill.shares, 100);
+
+        // Only Alice's entry should have been removed.
+        assert_eq!(queue.pending().len(), 1);
+        assert_eq!(queue.pending()[0].staker, BOB);
+    }
+
+    #[test]
+    fn process_head_on_empty_queue_returns_none() {
+        let mut queue = WithdrawalQueue::new();
+        let result = queue.process_head(|_req| Ok::<(), &str>(()));
+        assert!(result.is_none());
     }
 }

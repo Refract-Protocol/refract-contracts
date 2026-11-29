@@ -130,6 +130,9 @@ pub fn status(env: &Env, recipient: &Address) -> Option<ScreeningStatus> {
 }
 
 /// Return `true` iff `recipient` is `Allowed`.
+///
+/// An unset key (no screening record) is treated as **not allowed** — only
+/// addresses explicitly added via [`allow`] pass this check.
 pub fn is_allowed(env: &Env, recipient: &Address) -> bool {
     matches!(status(env, recipient), Some(ScreeningStatus::Allowed))
 }
@@ -186,6 +189,18 @@ mod tests {
     }
 
     #[test]
+    fn unset_key_defaults_to_deny() {
+        let (env, addr) = setup();
+        // No entry has ever been written for this address.
+        assert_eq!(status(&env, &addr), None);
+        assert!(!is_allowed(&env, &addr));
+        assert_eq!(
+            require_allowed(&env, &addr),
+            Err(AllowlistError::NotAllowed)
+        );
+    }
+
+    #[test]
     fn allowed_address_passes() {
         let (env, addr) = setup();
         allow(&env, &addr);
@@ -224,5 +239,24 @@ mod tests {
         block(&env, &addr);
         allow(&env, &addr);
         assert!(is_allowed(&env, &addr));
+    }
+
+    #[test]
+    fn present_address_resolves_correctly() {
+        let (env, addr) = setup();
+        allow(&env, &addr);
+        assert!(is_allowed(&env, &addr));
+        assert_eq!(require_allowed(&env, &addr), Ok(()));
+    }
+
+    #[test]
+    fn absent_address_resolves_correctly() {
+        let (env, addr) = setup();
+        // addr was never listed — must behave as NotAllowed
+        assert!(!is_allowed(&env, &addr));
+        assert_eq!(
+            require_allowed(&env, &addr),
+            Err(AllowlistError::NotAllowed)
+        );
     }
 }

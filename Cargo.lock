@@ -1144,7 +1144,6 @@ dependencies = [
 name = "refract-grants"
 version = "0.1.0"
 dependencies = [
- "proptest",
  "refract-math",
  "sha2",
  "soroban-sdk",
