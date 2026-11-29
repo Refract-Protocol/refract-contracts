@@ -33,4 +33,6 @@ python3 scripts/ttl_keeper.py status [--config PATH]
 python3 scripts/ttl_keeper.py bump --dry-run [--config PATH]
 ```
 
-Run `python3 scripts/ttl_keeper.py bump` to submit the configured invocations; `--config` defaults to `scripts/ttl_keeper.toml`. Output is one JSON report; the exit code is 1 if any contract errored. The Python keeper uses only the standard library; a compatible Stellar CLI and funded keeper identity are required for live bumps.
+Run `cargo xtask ttl bump` to submit configured invocations. The Python keeper uses only the standard library; a compatible Stellar CLI and funded keeper identity are required for live bumps.
+
+The keeper only requests the configured `ttl_keys` (never a full ledger snapshot) and fetches the latest ledger once per run. With `bump --dry-run`, no commands are executed and each contract that needs a bump reports the keys it would extend under `would_extend`.
