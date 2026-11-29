@@ -66,9 +66,9 @@ pub enum RefractError {
     /// The contract is in a state where the call cannot be honoured (for
     /// example a deposit into a backstop whose capital was fully drawn).
     InvalidState = 114,
-    /// An amount was exactly zero where a strictly positive amount is
-    /// required (for example a compensation request).
-    ZeroAmount = 115,
+    /// The principal is already registered (for example a payout recipient
+    /// re-registered in the payout registry).
+    AlreadyRegistered = 115,
 }
 
 impl RefractError {
@@ -93,7 +93,7 @@ impl RefractError {
         RefractError::NothingToClaim,
         RefractError::Overflow,
         RefractError::InvalidState,
-        RefractError::ZeroAmount,
+        RefractError::AlreadyRegistered,
     ];
 
     /// The stable `u32` code carried by a revert.
@@ -162,7 +162,7 @@ mod test {
             (RefractError::NothingToClaim, 112),
             (RefractError::Overflow, 113),
             (RefractError::InvalidState, 114),
-            (RefractError::ZeroAmount, 115),
+            (RefractError::AlreadyRegistered, 115),
         ];
         for (err, code) in expected {
             assert_eq!(err.code(), code);

@@ -21,7 +21,7 @@ pub enum AmountError {
     UnsupportedDecimals,
     /// The converted amount does not fit in an i128.
     Overflow,
-    /// A compensation request carried an amount of zero.
+    /// The amount is zero, which can never be meaningfully paid out.
     ZeroAmount,
 }
 
@@ -52,9 +52,9 @@ pub fn from_protocol(amount: i128, token_decimals: u32) -> Result<i128, AmountEr
     convert(amount, PROTOCOL_DECIMALS, token_decimals)
 }
 
-/// Validates a compensation request amount, rejecting zero. Returns the amount
-/// unchanged when it is positive.
-pub fn validate_compensation(amount: i128) -> Result<i128, AmountError> {
+/// Validates a compensation amount in the protocol's 7-decimal fixed point.
+/// Zero is rejected because it can never be meaningfully paid out.
+pub fn validate(amount: i128) -> Result<i128, AmountError> {
     if amount == 0 {
         return Err(AmountError::ZeroAmount);
     }
@@ -96,12 +96,9 @@ mod tests {
     }
 
     #[test]
-    fn zero_compensation_is_rejected() {
-        assert_eq!(validate_compensation(0), Err(AmountError::ZeroAmount));
-    }
-
-    #[test]
-    fn positive_compensation_is_accepted() {
-        assert_eq!(validate_compensation(1_000_000), Ok(1_000_000));
+    fn zero_amount_is_rejected_and_positive_amount_passes() {
+        assert_eq!(validate(0), Err(AmountError::ZeroAmount));
+        assert_eq!(validate(1), Ok(1));
+        assert_eq!(validate(10_000_000), Ok(10_000_000));
     }
 }

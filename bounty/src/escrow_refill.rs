@@ -5,8 +5,8 @@
 //! amount from the sponsor's budget. The rule is set by governance, and its
 //! target must be above its minimum, so each refill leaves the escrow with
 //! headroom. A refill that the sponsor cannot cover is refused, and the escrow
-//! is left unchanged. A refill that would push the escrow past its configured
-//! cap is likewise refused.
+//! is left unchanged. A refill that would push the escrow past the configured
+//! cap is likewise refused, leaving the escrow unchanged.
 
 /// When the escrow drops below `minimum`, top it up to `refill_to`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,8 +26,8 @@ pub enum EscrowError {
     InsufficientEscrow,
     /// The sponsor's budget does not cover the refill.
     InsufficientSponsorFunds,
-    /// The refill would push the escrow past its configured cap.
-    ExceedsCap,
+    /// The refill would push the escrow past the configured cap.
+    CapExceeded,
     /// A running total did not fit in an i128.
     Overflow,
 }
@@ -39,6 +39,7 @@ pub struct ProgramEscrow {
     balance: i128,
     cap: i128,
     rule: Option<RefillRule>,
+    cap: i128,
 }
 
 impl ProgramEscrow {
@@ -49,6 +50,7 @@ impl ProgramEscrow {
             balance: 0,
             cap: i128::MAX,
             rule: None,
+            cap: i128::MAX,
         }
     }
 
@@ -67,7 +69,13 @@ impl ProgramEscrow {
         self.rule
     }
 
-    /// Sets the maximum the escrow balance may reach. Governance only.
+    /// The configured cap on the escrow balance.
+    pub fn cap(&self) -> i128 {
+        self.cap
+    }
+
+    /// Sets the cap on the escrow balance. Governance only. The cap cannot be
+    /// negative.
     pub fn set_cap(&mut self, caller: u64, cap: i128) -> Result<(), EscrowError> {
         if caller != self.governance {
             return Err(EscrowError::Unauthorized);
@@ -126,7 +134,7 @@ impl ProgramEscrow {
     /// Applies the refill rule if the escrow is below its minimum. Takes the amount
     /// from the sponsor's budget and returns it. The refill is refused, and nothing
     /// changes, if the sponsor cannot cover it or if it would push the escrow past
-    /// its configured cap.
+    /// the configured cap.
     pub fn auto_refill(&mut self, sponsor_budget: i128) -> Result<i128, EscrowError> {
         let needed = match self.refill_needed() {
             Some(needed) => needed,
@@ -137,7 +145,7 @@ impl ProgramEscrow {
         }
         let new_balance = self.balance.checked_add(needed).ok_or(EscrowError::Overflow)?;
         if new_balance > self.cap {
-            return Err(EscrowError::ExceedsCap);
+            return Err(EscrowError::CapExceeded);
         }
         self.balance = new_balance;
         Ok(needed)
@@ -199,22 +207,37 @@ mod tests {
     }
 
     #[test]
-    fn a_refill_that_would_exceed_the_cap_is_refused_without_changes() {
+    fn a_refill_under_the_cap_succeeds() {
         let mut escrow = escrow();
-        escrow.set_cap(GOVERNANCE, 400).unwrap();
+        escrow.set_cap(GOVERNANCE, 1_000).unwrap();
         escrow.pay(250).unwrap();
-        assert_eq!(escrow.refill_needed(), Some(450));
-        assert_eq!(escrow.auto_refill(1_000), Err(EscrowError::ExceedsCap));
-        assert_eq!(escrow.balance(), 50);
+        assert_eq!(escrow.auto_refill(1_000), Ok(450));
+        assert_eq!(escrow.balance(), 500);
     }
 
     #[test]
-    fn a_refill_within_the_cap_is_allowed() {
+    fn a_refill_landing_exactly_on_the_cap_succeeds() {
         let mut escrow = escrow();
         escrow.set_cap(GOVERNANCE, 500).unwrap();
         escrow.pay(250).unwrap();
         assert_eq!(escrow.auto_refill(1_000), Ok(450));
         assert_eq!(escrow.balance(), 500);
+    }
+
+    #[test]
+    fn a_refill_past_the_cap_is_refused_without_changes() {
+        let mut escrow = escrow();
+        escrow.set_cap(GOVERNANCE, 400).unwrap();
+        escrow.pay(250).unwrap();
+        assert_eq!(escrow.auto_refill(1_000), Err(EscrowError::CapExceeded));
+        assert_eq!(escrow.balance(), 50);
+    }
+
+    #[test]
+    fn the_cap_is_governance_only_and_cannot_be_negative() {
+        let mut escrow = ProgramEscrow::new(GOVERNANCE);
+        assert_eq!(escrow.set_cap(2, 100), Err(EscrowError::Unauthorized));
+        assert_eq!(escrow.set_cap(GOVERNANCE, -1), Err(EscrowError::InvalidAmount));
     }
 
     #[test]
