@@ -1099,6 +1099,7 @@ dependencies = [
 name = "refract-backstop"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "refract-common",
  "refract-math",
  "refract-registry",
