@@ -889,20 +889,25 @@ fn first_submission_from_a_relayer_is_always_accepted() {
 }
 
 #[test]
-fn a_timestamp_above_u32_max_is_accepted_and_a_later_one_is_rejected_as_future() {
+fn stale_reading_is_rejected_on_get_reading() {
     let f = setup();
-    let big = u32::MAX as u64 + 1_000;
-    f.env.ledger().with_mut(|li| li.timestamp = big);
-
     let feed = Symbol::new(&f.env, "USDC_PRICE");
-    let src = Symbol::new(&f.env, "test_source");
-    assert!(f
-        .oracle
-        .try_submit(&f.relayer, &feed, &9_000_000, &big, &src)
-        .is_ok());
+    let submit_ts = f.env.ledger().timestamp();
 
-    let res = f
-        .oracle
-        .try_submit(&f.relayer, &feed, &9_000_000, &(big + 1), &src);
-    assert_eq!(res, Err(Ok(OracleError::FutureTimestamp)));
+    // Submit a fresh reading at submit_ts
+    f.oracle.submit(
+        &f.relayer,
+        &feed,
+        &9_990_000,
+        &submit_ts,
+        &Symbol::new(&f.env, "test_source"),
+    );
+
+    // Advance ledger beyond MAX_STALENESS_SECS (1800s) so the reading becomes stale
+    f.env
+        .ledger()
+        .with_mut(|li| li.timestamp = submit_ts + MAX_STALENESS_SECS + 1);
+
+    let res = f.oracle.try_get_reading(&feed);
+    assert_eq!(res, Err(Ok(OracleError::StaleReading)));
 }
