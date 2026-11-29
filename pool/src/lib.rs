@@ -216,7 +216,7 @@ pub struct PoolConfig {
 }
 
 #[contracttype]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PoolStats {
     pub total_capital: i128,
     pub total_coverage: i128,
@@ -236,6 +236,19 @@ pub struct PoolStats {
 pub struct OracleData {
     pub value: i128, // current metric (price, percentage change, etc)
     pub updated_at: u64,
+}
+
+/// Cached premium-curve parameters, valid for the current CurveVersion.
+/// Invalidated whenever set_pool_config() increments CurveVersion.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurveCache {
+    pub version: u64,
+    pub base_premium_rate_bps: u32,
+    pub max_utilization_bps: u32,
+    pub min_coverage: i128,
+    pub max_coverage: i128,
+    pub lockup_days: u32,
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -280,6 +293,7 @@ impl RefractPool {
         };
         env.storage().instance().set(&DataKey::PoolConfig, &config);
         env.storage().instance().set(&DataKey::Initialized, &true);
+        env.storage().instance().set(&DataKey::CurveVersion, &0u64);
 
         env.events().publish((symbol_short!("INIT"),), (admin,));
         Ok(())
@@ -824,6 +838,18 @@ impl RefractPool {
     pub fn set_pool_config(env: Env, caller: Address, config: PoolConfig) -> Result<(), PoolError> {
         Self::require_admin(&env, &caller)?;
         env.storage().instance().set(&DataKey::PoolConfig, &config);
+
+        // Invalidate the curve cache so the next quote recomputes from the new config.
+        let version: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::CurveVersion)
+            .unwrap_or(0);
+        let new_version = version + 1;
+        env.storage()
+            .instance()
+            .set(&DataKey::CurveVersion, &new_version);
+        env.storage().instance().remove(&DataKey::CurveCache);
 
         env.events().publish((symbol_short!("CFG_SET"),), ());
         Ok(())
