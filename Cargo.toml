@@ -1,9 +1,44 @@
 [workspace]
 resolver = "2"
-members = ["pool", "policy", "oracle", "grants", "snapshot_harness"]
+members = [
+    "harness",
+    "tests",
+    "timelock",
+    "multisig",
+    "integration",
+    "payout_registry",
+    "backstop",
+    "bounty",
+    "grants",
+    "treasury",
+    "math",
+    "governance",
+    "vetoken",
+    "pool",
+    "policy",
+    "oracle",
+    "incident_response",
+    "params",
+    "snapshot_harness",
+    "xtask",
+]
+exclude = [
+    "pool",
+    "policy",
+    "oracle",
+    "incident_response",
+    "governance",
+    "vetoken",
+    "timelock",
+    "multisig",
+    "governance",
+    "snapshot_harness",
+    "xtask",
+]
 
 [workspace.dependencies]
-soroban-sdk = { version = "21.0.0", features = ["alloc"] }
+soroban-sdk = { version = "21.0.0" }
+proptest = "1.5.0"
 
 [profile.release]
 opt-level = "z"

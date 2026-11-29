@@ -1,7 +1,48 @@
-# Minimum acceptable line-coverage percentage for the workspace.
-# scripts/coverage.py reads this value and exits non-zero when the
-# measured coverage falls below it.
+# Per-crate minimum coverage, enforced by `scripts/coverage.py report`
+# (the `coverage` job in .github/workflows/ci.yml). Percentages are over
+# each crate's non-test source (src/test.rs and src/pricing_proptest.rs are
+# excluded), measured from host-run unit tests only.
 #
-# Raise this floor when you add well-tested code; never lower it.
-[coverage]
-min_percent = 80.0
+# Seeded at the baseline measured on 2026-09-28 (rounded down to 0.01%):
+# the job starts green and fails as soon as coverage drops.
+#
+# Raise a floor whenever coverage goes up. Lowering one is an explicit
+# decision: CI fails any PR that lowers a value here unless it carries the
+# `coverage-floor-lowered` label. Explain why in the PR.
+
+[pool]
+lines = 96.51
+branches = 89.66
+
+[policy]
+lines = 97.30
+branches = 93.75
+
+[oracle]
+lines = 87.43
+branches = 83.33
+
+
+[backstop]
+lines = 85.00
+branches = 75.00
+
+[bounty]
+lines = 85.00
+branches = 75.00
+
+[grants]
+lines = 88.00
+branches = 78.00
+
+[treasury]
+lines = 90.00
+branches = 80.00
+
+[params]
+lines = 90.00
+branches = 82.00
+
+[math]
+lines = 95.00
+branches = 90.00

@@ -1,4 +1,28 @@
+//! # RefractPool
+//!
+//! Primary parametric insurance underwriting pool.
+//!
+//! ## Cross-Contract Call Graph & Reentrancy Safety (#241)
+//!
+//! - **Inbound calls**: Liquidity providers invoke `provide_capital` and
+//!   `withdraw_capital`; policyholders invoke `buy_policy`; permissionless
+//!   keepers/callers invoke `process_claim` and `expire_policy`.
+//! - **Outbound calls**: `token::Client::transfer` on the configured USDC asset
+//!   and `RefractPolicyRegistry::register_policy` / `deactivate_policy`.
+//! - **CEI & Reentrancy Invariant**: Every state-mutating entrypoint that
+//!   performs an outbound cross-contract call acquires `DataKey::ReentrancyLock`
+//!   in temporary storage, commits all pool accounting, share, and policy state
+//!   *before* invoking `token.transfer` or the policy registry, and releases
+//!   the lock upon completion. Re-entrant calls fail immediately with
+//!   [`PoolError::ReentrancyDetected`].
+
 #![no_std]
+// clippy.toml bans unwrap/expect, but soroban's #[contract]/#[contractimpl]
+// macros emit unwrap() in the test client they generate whenever
+// soroban-sdk/testutils is enabled anywhere in the workspace build, so the
+// lint cannot pass `cargo clippy --all-targets`. The no-unwrap rule for
+// contract code is enforced by scripts/check_soroban_footguns.py instead.
+#![allow(clippy::disallowed_methods)]
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, Env,
@@ -58,25 +82,36 @@ pub struct PolicyRegistration {
 
 // ── Storage Keys ──────────────────────────────────────────────────────────────
 #[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PoolAccounting {
+    pub total_capital: i128,
+    pub total_coverage: i128,
+    pub total_premiums: i128,
+    pub total_shares: i128,
+    pub next_policy_id: u64,
+}
+
+#[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
     UsdcToken,
     PolicyRegistry, // RefractPolicyRegistry contract address
-    TotalCapital,
-    TotalCoverage, // sum of all active policy coverage amounts
-    TotalPremiums, // accumulated premiums (protocol revenue)
+    Accounting,     // Consolidated PoolAccounting struct
+    TotalCapital,   // Legacy key for migration
+    TotalCoverage,  // Legacy key for migration
+    TotalPremiums,  // Legacy key for migration
     Shares(Address),
-    TotalShares,
+    TotalShares, // Legacy key for migration
     Policy(u64),
     UserPolicies(Address),
-    NextPolicyId,
+    NextPolicyId, // Legacy key for migration
     PoolConfig,
     Initialized,
     OracleData(CoverageType), // latest oracle reading per type
     LastDeposit(Address),     // provider → timestamp of their most recent provide_capital()
-    CurveVersion,             // monotonic counter, incremented on every set_pool_config
-    CurveCache,               // cached PoolConfig at the current CurveVersion
+    ReentrancyLock,           // temporary-storage reentrancy lock (#241)
+    Backstop,                 // optional RefractBackstop contract address for per-feed caps (#240)
 }
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -99,6 +134,8 @@ pub enum PoolError {
     CapitalLocked = 13, // can't withdraw during a claim event
     PolicyNotYetExpired = 14,
     LockupActive = 15, // can't withdraw until lockup_days have passed since the last deposit
+    ReentrancyDetected = 16,
+    FeedCapExceeded = 17,
 }
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -132,6 +169,40 @@ pub struct Policy {
     pub end_time: u64,
     pub status: PolicyStatus,
     pub payout_at: Option<u64>,
+}
+/// Cached state snapshot of pool configuration and running counters.
+/// Loaded once per state-mutating entrypoint to eliminate redundant storage reads.
+#[derive(Clone, Debug)]
+pub struct PoolState {
+    pub config: PoolConfig,
+    pub total_capital: i128,
+    pub total_shares: i128,
+    pub total_coverage: i128,
+}
+
+impl PoolState {
+    /// Load current state snapshot from instance storage.
+    pub fn load(env: &Env) -> Self {
+        let config: PoolConfig = env
+            .storage()
+            .instance()
+            .get(&DataKey::PoolConfig)
+            .unwrap_or(PoolConfig {
+                base_premium_rate_bps: 300,
+                max_utilization_bps: 8000,
+                min_coverage: 100 * PRECISION,
+                max_coverage: 50_000 * PRECISION,
+                lockup_days: 7,
+            });
+        let acc = RefractPool::_accounting(env);
+
+        Self {
+            config,
+            total_capital: acc.total_capital,
+            total_shares: acc.total_shares,
+            total_coverage: acc.total_coverage,
+        }
+    }
 }
 
 #[contracttype]
@@ -204,15 +275,14 @@ impl RefractPool {
         env.storage()
             .instance()
             .set(&DataKey::PolicyRegistry, &policy_registry);
-        env.storage().instance().set(&DataKey::TotalCapital, &0i128);
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalCoverage, &0i128);
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalPremiums, &0i128);
-        env.storage().instance().set(&DataKey::TotalShares, &0i128);
-        env.storage().instance().set(&DataKey::NextPolicyId, &0u64);
+        let accounting = PoolAccounting {
+            total_capital: 0i128,
+            total_coverage: 0i128,
+            total_premiums: 0i128,
+            total_shares: 0i128,
+            next_policy_id: 0u64,
+        };
+        Self::_save_accounting(&env, &accounting);
 
         let config = PoolConfig {
             base_premium_rate_bps: 300,       // 3% base
@@ -240,7 +310,8 @@ impl RefractPool {
         if amount <= 0 {
             return Err(PoolError::ZeroAmount);
         }
-        Ok(Self::_calc_shares(&env, amount))
+        let state = PoolState::load(&env);
+        Ok(Self::_calc_shares(&state, amount))
     }
 
     /// Deposit USDC as risk capital, receive pool shares.
@@ -250,55 +321,50 @@ impl RefractPool {
         if amount <= 0 {
             return Err(PoolError::ZeroAmount);
         }
+        Self::acquire_reentrancy_guard(&env)?;
 
-        let usdc: Address = env.storage().instance().get(&DataKey::UsdcToken).unwrap();
-        token::Client::new(&env, &usdc).transfer(
-            &provider,
-            &env.current_contract_address(),
-            &amount,
-        );
+        let state = PoolState::load(&env);
 
-        let shares = Self::_calc_shares(&env, amount);
+        let usdc: Address = match env.storage().instance().get(&DataKey::UsdcToken) {
+            Some(u) => u,
+            None => {
+                Self::release_reentrancy_guard(&env);
+                return Err(PoolError::NotInitialized);
+            }
+        };
 
-        let mut total_capital: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalCapital)
-            .unwrap_or(0);
-        let mut total_shares: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalShares)
-            .unwrap_or(0);
+        // Effects: commit pool accounting, provider shares, and deposit timestamp
+        // prior to the external token transfer (strict CEI).
+        let shares = Self::_calc_shares(&state, amount);
+
         let mut user_shares: i128 = env
             .storage()
             .persistent()
             .get(&DataKey::Shares(provider.clone()))
             .unwrap_or(0);
-
-        total_capital += amount;
-        total_shares += shares;
         user_shares += shares;
 
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalCapital, &total_capital);
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalShares, &total_shares);
+        let mut acc = Self::_accounting(&env);
+        acc.total_capital += amount;
+        acc.total_shares += shares;
+        Self::_save_accounting(&env, &acc);
+
         env.storage()
             .persistent()
             .set(&DataKey::Shares(provider.clone()), &user_shares);
 
-        // Resets the lockup clock on every deposit, including top-ups —
-        // simpler than tracking per-deposit tranches, at the cost of a
-        // top-up re-locking a provider's entire position rather than just
-        // the newly-added portion. Matches this contract's existing
-        // pool-wide (not per-tranche) granularity elsewhere.
         env.storage().persistent().set(
             &DataKey::LastDeposit(provider.clone()),
             &env.ledger().timestamp(),
         );
+
+        // Interactions: outbound token transfer while reentrancy lock is held.
+        token::Client::new(&env, &usdc).transfer(
+            &provider,
+            &env.current_contract_address(),
+            &amount,
+        );
+        Self::release_reentrancy_guard(&env);
 
         env.events()
             .publish((symbol_short!("PROVIDE"), provider), (amount, shares));
@@ -318,7 +384,8 @@ impl RefractPool {
         if shares <= 0 {
             return Err(PoolError::ZeroAmount);
         }
-        Self::_quote_withdrawal(&env, shares)
+        let state = PoolState::load(&env);
+        Self::_quote_withdrawal(&state, shares)
     }
 
     /// Withdraw capital by burning shares.
@@ -328,6 +395,7 @@ impl RefractPool {
         if shares <= 0 {
             return Err(PoolError::ZeroAmount);
         }
+        Self::acquire_reentrancy_guard(&env)?;
 
         let user_shares: i128 = env
             .storage()
@@ -335,49 +403,54 @@ impl RefractPool {
             .get(&DataKey::Shares(provider.clone()))
             .unwrap_or(0);
         if user_shares < shares {
+            Self::release_reentrancy_guard(&env);
             return Err(PoolError::InsufficientShares);
         }
 
-        let config: PoolConfig = env.storage().instance().get(&DataKey::PoolConfig).unwrap();
+        let state = PoolState::load(&env);
+
         let last_deposit: Option<u64> = env
             .storage()
             .persistent()
             .get(&DataKey::LastDeposit(provider.clone()));
         if let Some(last_deposit) = last_deposit {
-            let unlocks_at = last_deposit + (config.lockup_days as u64) * 86_400;
+            let lockup_secs = (state.config.lockup_days as u64).saturating_mul(86_400);
+            let unlocks_at = last_deposit.saturating_add(lockup_secs);
             if env.ledger().timestamp() < unlocks_at {
+                Self::release_reentrancy_guard(&env);
                 return Err(PoolError::LockupActive);
             }
         }
 
-        let usdc_out = Self::_quote_withdrawal(&env, shares)?;
-        let total_capital: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalCapital)
-            .unwrap_or(0);
-        let total_shares: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalShares)
-            .unwrap_or(0);
+        let usdc_out = match Self::_quote_withdrawal(&state, shares) {
+            Ok(out) => out,
+            Err(e) => {
+                Self::release_reentrancy_guard(&env);
+                return Err(e);
+            }
+        };
+        let mut acc = Self::_accounting(&env);
+        acc.total_capital -= usdc_out;
+        acc.total_shares -= shares;
+        Self::_save_accounting(&env, &acc);
 
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalCapital, &(total_capital - usdc_out));
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalShares, &(total_shares - shares));
         env.storage()
             .persistent()
             .set(&DataKey::Shares(provider.clone()), &(user_shares - shares));
 
-        let usdc: Address = env.storage().instance().get(&DataKey::UsdcToken).unwrap();
+        let usdc: Address = match env.storage().instance().get(&DataKey::UsdcToken) {
+            Some(u) => u,
+            None => {
+                Self::release_reentrancy_guard(&env);
+                return Err(PoolError::NotInitialized);
+            }
+        };
         token::Client::new(&env, &usdc).transfer(
             &env.current_contract_address(),
             &provider,
             &usdc_out,
         );
+        Self::release_reentrancy_guard(&env);
 
         env.events()
             .publish((symbol_short!("WITHDRAW"), provider), (shares, usdc_out));
@@ -394,62 +467,83 @@ impl RefractPool {
     /// tell a quote was for a purchase that could never succeed.
     pub fn quote_premium(env: Env, params: PolicyParams) -> Result<i128, PoolError> {
         Self::assert_initialized(&env)?;
-        let config: PoolConfig = Self::_get_cached_config(&env);
-        Self::_check_coverage_capacity(&env, &config, params.coverage_amount)?;
-        Ok(Self::_calc_premium(&config, &params))
+        let state = PoolState::load(&env);
+        Self::_check_coverage_capacity(&state, params.coverage_amount)?;
+        Ok(Self::_calc_premium(&state.config, &params))
     }
 
     /// Buy an insurance policy. Caller pays the premium upfront.
     pub fn buy_policy(env: Env, holder: Address, params: PolicyParams) -> Result<u64, PoolError> {
         holder.require_auth();
         Self::assert_initialized(&env)?;
+        Self::acquire_reentrancy_guard(&env)?;
 
-        let config: PoolConfig = Self::_get_cached_config(&env);
-        let new_coverage = Self::_check_coverage_capacity(&env, &config, params.coverage_amount)?;
+        let state = PoolState::load(&env);
+        let new_coverage = match Self::_check_coverage_capacity(&state, params.coverage_amount) {
+            Ok(c) => c,
+            Err(e) => {
+                Self::release_reentrancy_guard(&env);
+                return Err(e);
+            }
+        };
+        let feed_sym = Self::_feed_symbol(&params.coverage_type);
 
-        let premium = Self::_calc_premium(&config, &params);
+        // Enforce per-feed and per-holder concentration caps in RefractBackstop
+        // prior to transferring the premium (#240).
+        if let Some(backstop_addr) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::Backstop)
+        {
+            let check_res = env.try_invoke_contract::<(), soroban_sdk::InvokeError>(
+                &backstop_addr,
+                &Symbol::new(&env, "check_exposure_caps"),
+                Vec::from_array(
+                    &env,
+                    [
+                        holder.clone().into_val(&env),
+                        feed_sym.clone().into_val(&env),
+                        params.coverage_amount.into_val(&env),
+                    ],
+                ),
+            );
+            if !matches!(check_res, Ok(Ok(()))) {
+                Self::release_reentrancy_guard(&env);
+                return Err(PoolError::FeedCapExceeded);
+            }
+        }
+
+        let premium = Self::_calc_premium(&state.config, &params);
         let now = env.ledger().timestamp();
-        let end_time = now + (params.duration_days as u64) * 86_400;
+        let duration_secs = (params.duration_days as u64).saturating_mul(86_400);
+        let end_time = now.saturating_add(duration_secs);
         let registry_coverage_type = Self::_to_registry_coverage_type(&params.coverage_type);
 
-        // Transfer premium from holder
-        let usdc: Address = env.storage().instance().get(&DataKey::UsdcToken).unwrap();
-        token::Client::new(&env, &usdc).transfer(
-            &holder,
-            &env.current_contract_address(),
-            &premium,
-        );
+        let usdc: Address = match env.storage().instance().get(&DataKey::UsdcToken) {
+            Some(u) => u,
+            None => {
+                Self::release_reentrancy_guard(&env);
+                return Err(PoolError::NotInitialized);
+            }
+        };
+        let registry_addr: Address = match env.storage().instance().get(&DataKey::PolicyRegistry) {
+            Some(r) => r,
+            None => {
+                Self::release_reentrancy_guard(&env);
+                return Err(PoolError::NotInitialized);
+            }
+        };
 
-        // Record in pool capital (premiums accrue to LPs)
-        let mut total_cap: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalCapital)
-            .unwrap_or(0);
-        total_cap += premium;
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalCapital, &total_cap);
+        // Effects: record pool accounting, policy record, and holder policy list
+        // prior to external token transfer and registry invocation (strict CEI).
+        let mut acc = Self::_accounting(&env);
+        let id = acc.next_policy_id;
+        acc.total_capital += premium;
+        acc.total_premiums += premium;
+        acc.total_coverage = new_coverage;
+        acc.next_policy_id += 1;
+        Self::_save_accounting(&env, &acc);
 
-        let mut total_prem: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalPremiums)
-            .unwrap_or(0);
-        total_prem += premium;
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalPremiums, &total_prem);
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalCoverage, &new_coverage);
-
-        // Create policy
-        let id: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::NextPolicyId)
-            .unwrap_or(0);
         let policy = Policy {
             id,
             holder: holder.clone(),
@@ -466,9 +560,6 @@ impl RefractPool {
         env.storage()
             .persistent()
             .set(&DataKey::Policy(id), &policy);
-        env.storage()
-            .instance()
-            .set(&DataKey::NextPolicyId, &(id + 1));
 
         let mut user_policies: Vec<u64> = env
             .storage()
@@ -480,18 +571,14 @@ impl RefractPool {
             .persistent()
             .set(&DataKey::UserPolicies(holder.clone()), &user_policies);
 
-        // Mirror the policy into RefractPolicyRegistry so it's indexed for
-        // per-holder lookups. The pool is the source of truth for the id;
-        // this call authorizes as the pool contract itself (a direct
-        // contract-to-contract invocation satisfies `require_auth()` on the
-        // invoker's own address without an external signature). See the
-        // "RefractPolicyRegistry ABI mirror" note above for why this is a
-        // raw `invoke_contract` rather than a generated Client call.
-        let registry_addr: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::PolicyRegistry)
-            .ok_or(PoolError::NotInitialized)?;
+        // Interactions: transfer premium and mirror into RefractPolicyRegistry
+        // while the reentrancy lock is held.
+        token::Client::new(&env, &usdc).transfer(
+            &holder,
+            &env.current_contract_address(),
+            &premium,
+        );
+
         let registration = PolicyRegistration {
             policy_id: id,
             holder: holder.clone(),
@@ -515,6 +602,32 @@ impl RefractPool {
             _registered_id, id,
             "registry must echo back the id the pool assigned"
         );
+        Self::release_reentrancy_guard(&env);
+
+        // Record the policy's per-feed and per-holder exposure in RefractBackstop (#240).
+        if let Some(backstop_addr) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::Backstop)
+        {
+            let record_res = env.try_invoke_contract::<(), soroban_sdk::InvokeError>(
+                &backstop_addr,
+                &Symbol::new(&env, "record_policy_exposure"),
+                Vec::from_array(
+                    &env,
+                    [
+                        env.current_contract_address().into_val(&env),
+                        id.into_val(&env),
+                        holder.clone().into_val(&env),
+                        feed_sym.into_val(&env),
+                        params.coverage_amount.into_val(&env),
+                    ],
+                ),
+            );
+            if !matches!(record_res, Ok(Ok(()))) {
+                return Err(PoolError::FeedCapExceeded);
+            }
+        }
 
         env.events().publish(
             (symbol_short!("BUY"), holder),
@@ -529,18 +642,23 @@ impl RefractPool {
     /// Process a payout when the trigger condition is verified by oracle.
     /// Anyone can call this once the oracle confirms the trigger.
     pub fn process_claim(env: Env, policy_id: u64) -> Result<i128, PoolError> {
-        let mut policy: Policy = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Policy(policy_id))
-            .ok_or(PoolError::PolicyNotFound)?;
+        Self::acquire_reentrancy_guard(&env)?;
+        let mut policy: Policy = match env.storage().persistent().get(&DataKey::Policy(policy_id)) {
+            Some(p) => p,
+            None => {
+                Self::release_reentrancy_guard(&env);
+                return Err(PoolError::PolicyNotFound);
+            }
+        };
 
         if policy.status != PolicyStatus::Active {
+            Self::release_reentrancy_guard(&env);
             return Err(PoolError::AlreadyClaimed);
         }
 
         let now = env.ledger().timestamp();
         if now > policy.end_time {
+            Self::release_reentrancy_guard(&env);
             return Err(PoolError::PolicyExpired);
         }
 
@@ -569,6 +687,7 @@ impl RefractPool {
         };
 
         if !triggered {
+            Self::release_reentrancy_guard(&env);
             return Err(PoolError::PolicyNotTriggered);
         }
 
@@ -580,30 +699,20 @@ impl RefractPool {
             .persistent()
             .set(&DataKey::Policy(policy_id), &policy);
 
-        // Reduce pool capital
-        let mut total_cap: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalCapital)
-            .unwrap_or(0);
-        total_cap = (total_cap - payout).max(0);
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalCapital, &total_cap);
-
-        // Reduce outstanding coverage
-        let mut total_cov: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalCoverage)
-            .unwrap_or(0);
-        total_cov = (total_cov - payout).max(0);
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalCoverage, &total_cov);
+        // Reduce pool capital and outstanding coverage in consolidated record
+        let mut acc = Self::_accounting(&env);
+        acc.total_capital = (acc.total_capital - payout).max(0);
+        acc.total_coverage = (acc.total_coverage - payout).max(0);
+        Self::_save_accounting(&env, &acc);
 
         // Transfer USDC to holder
-        let usdc: Address = env.storage().instance().get(&DataKey::UsdcToken).unwrap();
+        let usdc: Address = match env.storage().instance().get(&DataKey::UsdcToken) {
+            Some(u) => u,
+            None => {
+                Self::release_reentrancy_guard(&env);
+                return Err(PoolError::NotInitialized);
+            }
+        };
         token::Client::new(&env, &usdc).transfer(
             &env.current_contract_address(),
             &policy.holder,
@@ -614,6 +723,8 @@ impl RefractPool {
         // is settled. See _deactivate_in_registry for why this is
         // best-effort and cannot roll back the payout above.
         Self::_deactivate_in_registry(&env, policy_id);
+        Self::_release_in_backstop(&env, policy_id);
+        Self::release_reentrancy_guard(&env);
 
         env.events().publish(
             (symbol_short!("CLAIM"), policy.holder),
@@ -631,18 +742,23 @@ impl RefractPool {
     /// was bought; only the *coverage* obligation (and the utilization it
     /// consumes) ends, freeing room for new policies.
     pub fn expire_policy(env: Env, policy_id: u64) -> Result<(), PoolError> {
-        let mut policy: Policy = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Policy(policy_id))
-            .ok_or(PoolError::PolicyNotFound)?;
+        Self::acquire_reentrancy_guard(&env)?;
+        let mut policy: Policy = match env.storage().persistent().get(&DataKey::Policy(policy_id)) {
+            Some(p) => p,
+            None => {
+                Self::release_reentrancy_guard(&env);
+                return Err(PoolError::PolicyNotFound);
+            }
+        };
 
         if policy.status != PolicyStatus::Active {
+            Self::release_reentrancy_guard(&env);
             return Err(PoolError::AlreadyClaimed);
         }
 
         let now = env.ledger().timestamp();
         if now <= policy.end_time {
+            Self::release_reentrancy_guard(&env);
             return Err(PoolError::PolicyNotYetExpired);
         }
 
@@ -651,17 +767,13 @@ impl RefractPool {
             .persistent()
             .set(&DataKey::Policy(policy_id), &policy);
 
-        let mut total_cov: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalCoverage)
-            .unwrap_or(0);
-        total_cov = (total_cov - policy.coverage_amount).max(0);
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalCoverage, &total_cov);
+        let mut acc = Self::_accounting(&env);
+        acc.total_coverage = (acc.total_coverage - policy.coverage_amount).max(0);
+        Self::_save_accounting(&env, &acc);
 
         Self::_deactivate_in_registry(&env, policy_id);
+        Self::_release_in_backstop(&env, policy_id);
+        Self::release_reentrancy_guard(&env);
 
         env.events()
             .publish((symbol_short!("EXPIRE"), policy.holder), (policy_id, now));
@@ -670,6 +782,21 @@ impl RefractPool {
     }
 
     // ── Admin ─────────────────────────────────────────────────────────────────
+
+    /// Wire the RefractBackstop contract consulted for per-feed underwriting
+    /// exposure limits (#240). Admin-gated.
+    pub fn set_backstop(env: Env, caller: Address, backstop: Address) -> Result<(), PoolError> {
+        Self::require_admin(&env, &caller)?;
+        env.storage().instance().set(&DataKey::Backstop, &backstop);
+        env.events()
+            .publish((symbol_short!("BKSTP_SET"), caller), (backstop,));
+        Ok(())
+    }
+
+    /// Return the configured RefractBackstop contract address, if any.
+    pub fn backstop(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Backstop)
+    }
 
     /// Repoint the RefractPolicyRegistry this pool indexes policies into.
     /// Only needed for redeploys/migrations — `initialize` already wires the
@@ -754,21 +881,10 @@ impl RefractPool {
     // ── View Functions ────────────────────────────────────────────────────────
 
     pub fn pool_stats(env: Env) -> PoolStats {
-        let total_capital: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalCapital)
-            .unwrap_or(0);
-        let total_coverage: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalCoverage)
-            .unwrap_or(0);
-        let total_shares: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalShares)
-            .unwrap_or(0);
+        let acc = Self::_accounting(&env);
+        let total_capital: i128 = acc.total_capital;
+        let total_coverage: i128 = acc.total_coverage;
+        let total_shares: i128 = acc.total_shares;
         let config: PoolConfig = env
             .storage()
             .instance()
@@ -807,313 +923,7 @@ impl RefractPool {
         }
     }
 
-    pub fn get_policy(env: Env, id: u64) -> Option<Policy> {
-        env.storage().persistent().get(&DataKey::Policy(id))
-    }
-
-    /// Batch-fetch multiple policies by id in one call — e.g. every id from
-    /// user_policies(), which otherwise requires one get_policy() round trip
-    /// per id to render a holder's full policy list. Skips any id that
-    /// doesn't resolve rather than failing the whole batch (shouldn't
-    /// happen for ids sourced from user_policies(), but this stays
-    /// defensive instead of letting one bad id block the rest).
-    pub fn get_policies(env: Env, ids: Vec<u64>) -> Vec<Policy> {
-        let mut out = Vec::new(&env);
-        for id in ids.iter() {
-            if let Some(policy) = env
-                .storage()
-                .persistent()
-                .get::<DataKey, Policy>(&DataKey::Policy(id))
-            {
-                out.push_back(policy);
-            }
-        }
-        out
-    }
-
-    pub fn user_policies(env: Env, user: Address) -> Vec<u64> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::UserPolicies(user))
-            .unwrap_or(Vec::new(&env))
-    }
-
-    pub fn shares_of(env: Env, user: Address) -> i128 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Shares(user))
-            .unwrap_or(0)
-    }
-
-    /// Unix timestamp at which `provider` may next successfully call
-    /// withdraw_capital(), or `None` if they've never deposited (and so
-    /// aren't subject to any lockup). Lets a caller check the same
-    /// `LockupActive` condition withdraw_capital() enforces without
-    /// submitting a transaction that would just be rejected.
-    pub fn lockup_expires_at(env: Env, provider: Address) -> Option<u64> {
-        let last_deposit: u64 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::LastDeposit(provider))?;
-        let config: PoolConfig = env.storage().instance().get(&DataKey::PoolConfig).unwrap();
-        Some(last_deposit + (config.lockup_days as u64) * 86_400)
-    }
-
-    /// The RefractPolicyRegistry address this pool currently indexes
-    /// policies into.
-    pub fn policy_registry(env: Env) -> Option<Address> {
-        env.storage().instance().get(&DataKey::PolicyRegistry)
-    }
-
-    /// The address currently authorized to call every admin-gated function
-    /// (set_admin, set_policy_registry, set_pool_config, update_oracle).
-    /// Without this, verifying who holds admin control — e.g. confirming a
-    /// set_admin() rotation actually landed — meant replaying event history
-    /// instead of just reading current state.
-    pub fn admin(env: Env) -> Option<Address> {
-        env.storage().instance().get(&DataKey::Admin)
-    }
-
-    /// The pool's current operational parameters (rates, utilization cap,
-    /// coverage bounds, lockup period). Without this, set_pool_config()
-    /// would be a write with no matching read — callers had no way to
-    /// check the live values before deciding what to change, or to notice
-    /// if they'd drifted from whatever a client cached at deploy time.
-    pub fn pool_config(env: Env) -> Option<PoolConfig> {
-        env.storage().instance().get(&DataKey::PoolConfig)
-    }
-
-    // ── Internals ─────────────────────────────────────────────────────────────
-
-    /// Translate the pool's own `CoverageType` into the wire-compatible
-    /// mirror used for the registry's ABI (see the "RefractPolicyRegistry
-    /// ABI mirror" note near the top of this file for why they're separate
-    /// types instead of a shared crate).
-    fn _to_registry_coverage_type(t: &CoverageType) -> RegistryCoverageType {
-        match t {
-            CoverageType::StablecoinDepeg => RegistryCoverageType::StablecoinDepeg,
-            CoverageType::MarketCrash => RegistryCoverageType::MarketCrash,
-            CoverageType::LiquidationShield => RegistryCoverageType::LiquidationShield,
-            CoverageType::SmartContractRisk => RegistryCoverageType::SmartContractRisk,
-            CoverageType::FlightDelay => RegistryCoverageType::FlightDelay,
-        }
-    }
-
-    /// Deactivate a policy's mirrored record in RefractPolicyRegistry (claim
-    /// paid out, or the policy lapsed). Best-effort and non-blocking: the
-    /// pool's own `Policy.status` is always the authoritative record, so a
-    /// missing registry or a failed/reverted registry call must not stop a
-    /// payout that's already been transferred — money owed to the
-    /// policyholder outranks keeping a secondary index in sync. Uses
-    /// `try_invoke_contract` (rather than `invoke_contract`, which panics on
-    /// any callee failure) specifically so registry issues can't roll back
-    /// funds that already moved.
-    fn _deactivate_in_registry(env: &Env, policy_id: u64) {
-        let registry_addr: Option<Address> = env.storage().instance().get(&DataKey::PolicyRegistry);
-        let Some(registry_addr) = registry_addr else {
-            return;
-        };
-        let _ = env.try_invoke_contract::<(), soroban_sdk::InvokeError>(
-            &registry_addr,
-            &Symbol::new(env, "deactivate_policy"),
-            Vec::from_array(
-                env,
-                [
-                    env.current_contract_address().into_val(env),
-                    policy_id.into_val(env),
-                ],
-            ),
-        );
-    }
-
-    fn _calc_premium(config: &PoolConfig, params: &PolicyParams) -> i128 {
-        // Premium = coverage × base_rate × risk_multiplier × (days/365)
-        let base = params.coverage_amount * (config.base_premium_rate_bps as i128) / BPS;
-        let duration_factor = params.duration_days as i128 * PRECISION / 365;
-        let risk_multiplier = match params.coverage_type {
-            CoverageType::StablecoinDepeg => 100,   // 1.0× (low risk)
-            CoverageType::MarketCrash => 150,       // 1.5×
-            CoverageType::LiquidationShield => 200, // 2.0×
-            CoverageType::SmartContractRisk => 300, // 3.0×
-            CoverageType::FlightDelay => 80,        // 0.8× (very low risk)
-        };
-        base * duration_factor / PRECISION * risk_multiplier / 100
-    }
-
-    fn _calc_shares(env: &Env, amount: i128) -> i128 {
-        let total_capital: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalCapital)
-            .unwrap_or(0);
-        let total_shares: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalShares)
-            .unwrap_or(0);
-        if total_shares == 0 || total_capital == 0 {
-            amount // 1:1 initial
-        } else {
-            amount * total_shares / total_capital
-        }
-    }
-
-    /// Return the PoolConfig, using a version-keyed cache to avoid re-reading
-    /// storage on every quote in a batch.  Invalidated by set_pool_config().
-    fn _get_cached_config(env: &Env) -> PoolConfig {
-        let version: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::CurveVersion)
-            .unwrap_or(0);
-
-        if let Some(cache) = env
-            .storage()
-            .instance()
-            .get::<DataKey, CurveCache>(&DataKey::CurveCache)
-        {
-            if cache.version == version {
-                return PoolConfig {
-                    base_premium_rate_bps: cache.base_premium_rate_bps,
-                    max_utilization_bps: cache.max_utilization_bps,
-                    min_coverage: cache.min_coverage,
-                    max_coverage: cache.max_coverage,
-                    lockup_days: cache.lockup_days,
-                };
-            }
-        }
-
-        // Cache miss or stale — read from storage and repopulate.
-        let config: PoolConfig = env.storage().instance().get(&DataKey::PoolConfig).unwrap();
-        env.storage().instance().set(
-            &DataKey::CurveCache,
-            &CurveCache {
-                version,
-                base_premium_rate_bps: config.base_premium_rate_bps,
-                max_utilization_bps: config.max_utilization_bps,
-                min_coverage: config.min_coverage,
-                max_coverage: config.max_coverage,
-                lockup_days: config.lockup_days,
-            },
-        );
-        config
-    }
-
-    /// Shared by quote_premium() and buy_policy() so the preview and the
-    /// real purchase path can never silently diverge. Checks coverage_amount
-    /// against config.min_coverage/max_coverage and the pool's remaining
-    /// underwriting capacity, returning the resulting total_coverage (which
-    /// buy_policy() needs afterward to update storage) on success.
-    fn _check_coverage_capacity(
-        env: &Env,
-        config: &PoolConfig,
-        coverage_amount: i128,
-    ) -> Result<i128, PoolError> {
-        if coverage_amount < config.min_coverage {
-            return Err(PoolError::InsufficientCapacity);
-        }
-        if coverage_amount > config.max_coverage {
-            return Err(PoolError::InsufficientCapacity);
-        }
-
-        let total_capital: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalCapital)
-            .unwrap_or(0);
-        let total_coverage: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalCoverage)
-            .unwrap_or(0);
-        let new_coverage = total_coverage + coverage_amount;
-        let max_coverage_capacity = total_capital * (config.max_utilization_bps as i128) / BPS;
-
-        if new_coverage > max_coverage_capacity {
-            return Err(PoolError::InsufficientCapacity);
-        }
-
-        Ok(new_coverage)
-    }
-
-    /// Shared by quote_withdrawal() and withdraw_capital() so the preview
-    /// and the real withdrawal path can never silently diverge.
-    fn _quote_withdrawal(env: &Env, shares: i128) -> Result<i128, PoolError> {
-        let total_capital: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalCapital)
-            .unwrap_or(0);
-        let total_coverage: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalCoverage)
-            .unwrap_or(0);
-        let total_shares: i128 = env
-            .storage()
-            .instance()
-            .get(&DataKey::TotalShares)
-            .unwrap_or(0);
-        let config: PoolConfig = env.storage().instance().get(&DataKey::PoolConfig).unwrap();
-
-        // No caller can ever hold more than total_shares (provide_capital/
-        // withdraw_capital maintain that invariant), so a quote for more
-        // than that is impossible to honor. Without this check, shares far
-        // above total_shares makes usdc_out exceed total_capital, which
-        // drives new_capital negative below and skips the utilization
-        // check entirely (its guard is `new_capital > 0`) — returning a
-        // fabricated payout instead of an error. withdraw_capital() itself
-        // can never trigger this: it already rejects shares above the
-        // caller's own balance, which is always <= total_shares, before
-        // reaching this shared helper.
-        if shares > total_shares {
-            return Err(PoolError::InsufficientShares);
-        }
-
-        let usdc_out = if total_shares == 0 {
-            0
-        } else {
-            shares * total_capital / total_shares
-        };
-
-        // Check post-withdrawal utilization stays safe
-        let new_capital = total_capital - usdc_out;
-        if new_capital > 0 {
-            let new_util = total_coverage * BPS / new_capital;
-            if new_util > config.max_utilization_bps as i128 {
-                return Err(PoolError::CapitalLocked);
-            }
-        }
-
-        Ok(usdc_out)
-    }
-
-    fn assert_initialized(env: &Env) -> Result<(), PoolError> {
-        if !env.storage().instance().has(&DataKey::Initialized) {
-            return Err(PoolError::NotInitialized);
-        }
-        Ok(())
-    }
-
-    /// Shared by every admin-gated entrypoint (set_policy_registry,
-    /// set_admin, set_pool_config, update_oracle) so the auth + principal
-    /// check can't drift between them.
-    fn require_admin(env: &Env, caller: &Address) -> Result<(), PoolError> {
-        caller.require_auth();
-        let admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(PoolError::NotInitialized)?;
-        if caller != &admin {
-            return Err(PoolError::Unauthorized);
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod test;
-
-#[cfg(test)]
-mod pricing_proptest;
+    /// Cheap, pure single-read view of aggregate in-force coverage across all active policies.
+    /// Consulted by `RefractBackstop` health and solvency views (#239).
+    pub fn aggregate_in_force_coverage(env: Env) -> i128 {
+        Self::_

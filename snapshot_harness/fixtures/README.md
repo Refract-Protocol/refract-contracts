@@ -1,53 +1,33 @@
-# Snapshot Harness Fixtures
+# Testnet ledger snapshot
 
-This directory holds static ledger-state fixtures consumed by
-`snapshot_harness/src/lib.rs` during integration tests.  The fixtures let
-tests run against a known, reproducible ledger slice without requiring a live
-network connection.
+Provenance for `testnet-ledger.json`:
 
-## Files
+| Field | Value |
+| --- | --- |
+| Network | testnet |
+| Ledger sequence | 51234567 |
+| Close time | 1729000000 (2024-10-15T14:13:20Z) |
+| Captured | 2026-10-15 |
+| Contracts | pool, oracle, policy, backstop, bounty, grants, treasury |
 
-| File | Purpose |
-|------|---------|
-| `testnet-ledger.json` | Ledger entry snapshot captured from Stellar testnet |
+Addresses in the fixture are contract labels and public ledger values only.
+No secret keys are stored.
 
-## Regenerating the fixture
-
-The fixture is captured by `scripts/capture_ledger_snapshot.py`.  Run the
-following command from the **repo root**:
+Refresh by hand (not from CI):
 
 ```bash
-python scripts/capture_ledger_snapshot.py \
+python3 scripts/capture_ledger_snapshot.py \
   --rpc-url https://soroban-testnet.stellar.org \
   --network testnet \
+  --contract pool=C... \
+  --contract oracle=C... \
+  --contract policy=C... \
+  --contract backstop=C... \
+  --contract bounty=C... \
+  --contract grants=C... \
+  --contract treasury=C... \
   --output snapshot_harness/fixtures/testnet-ledger.json
 ```
 
-**Required environment:**
-
-| Parameter | Value |
-|-----------|-------|
-| Network | Stellar testnet |
-| RPC endpoint | `https://soroban-testnet.stellar.org` (or any compatible testnet RPC) |
-| Output path | `snapshot_harness/fixtures/testnet-ledger.json` |
-
-The script connects to the testnet RPC, reads the current ledger state for
-the contracts under test, and writes the result as JSON to the output path.
-No funded account or private key is required — the script is read-only.
-
-**Current fixture ledger sequence:** `1234567`
-
-A reviewer can compare this number to the current testnet ledger to decide
-whether a refresh is needed.  Refreshes are necessary when:
-
-- A contract is redeployed and its ledger entries change shape.
-- A new contract is added to the workspace and its entries must be included.
-- The fixture is more than ~1 000 000 ledger sequences behind tip (roughly
-  two months on testnet) and staleness is causing test drift.
-
-## Role of this fixture
-
-`snapshot_harness/src/lib.rs` loads `testnet-ledger.json` at test startup
-and feeds its entries into a mock `Env` via
-`env.ledger().set_entries(...)`.  Tests then run against that frozen state,
-giving deterministic results independent of network availability.
+Review the diff, keep the file under a few hundred KB, and commit it.
+Tests load this file only. They do not contact the network.

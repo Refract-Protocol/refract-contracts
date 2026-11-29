@@ -1,117 +1,133 @@
 #!/usr/bin/env python3
-"""
-Capture a ledger-entry snapshot from a Stellar Soroban RPC endpoint and
-write it as JSON to the snapshot harness fixtures directory.
+"""Capture a bounded set of Soroban ledger entries into a snapshot fixture.
+
+The contract list is explicit. Entries are sorted and hashed so the file is
+deterministic. Private keys are never read or written; only public contract
+ids and ledger values are stored.
 
 Usage:
-    python scripts/capture_ledger_snapshot.py \
-        --rpc-url https://soroban-testnet.stellar.org \
-        --network testnet \
-        --output snapshot_harness/fixtures/testnet-ledger.json
-
-The output file is consumed by snapshot_harness/src/lib.rs during
-integration tests (see snapshot_harness/fixtures/README.md for details).
+  python3 scripts/capture_ledger_snapshot.py \\
+    --rpc-url https://soroban-testnet.stellar.org \\
+    --network testnet \\
+    --contract pool=C... --contract oracle=C... \\
+    --output snapshot_harness/fixtures/testnet-ledger.json
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
-import sys
+import urllib.parse
 import urllib.request
-import urllib.error
-from datetime import datetime, timezone
-from pathlib import Path
+
+# Pool, oracle, policy, and the four claimant/backstop contracts.
+ALLOWED = ("pool", "oracle", "policy", "backstop", "bounty", "grants", "treasury")
+SCHEMA = 1
+VERSION = "1"
 
 
-REPO_ROOT = Path(__file__).parent.parent.resolve()
+def canonical_bytes(entries: list[dict]) -> bytes:
+    rows = sorted(entries, key=lambda entry: (entry["contract"], entry["key"]))
+    lines = [
+        f'{entry["contract"]}\t{entry["key"]}\t{entry["value"]}\t{entry["xdr"]}'
+        for entry in rows
+    ]
+    return "\n".join(lines).encode()
 
 
-def rpc_request(rpc_url: str, method: str, params: dict) -> dict:
-    """Send a JSON-RPC 2.0 request and return the result."""
-    payload = json.dumps(
-        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-    ).encode()
-    req = urllib.request.Request(
-        rpc_url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            body = json.loads(resp.read())
-    except urllib.error.URLError as exc:
-        sys.exit(f"error: RPC request failed: {exc}")
-
-    if "error" in body:
-        sys.exit(f"error: RPC error: {body['error']}")
-    return body.get("result", {})
+def content_hash(entries: list[dict]) -> str:
+    return hashlib.sha256(canonical_bytes(entries)).hexdigest()
 
 
-def get_latest_ledger(rpc_url: str) -> int:
-    """Return the current ledger sequence number from the RPC."""
-    result = rpc_request(rpc_url, "getLatestLedger", {})
-    return int(result["sequence"])
+def rpc(url: str, method: str, params: dict) -> dict:
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    request = urllib.request.Request(url, data=body, headers={"content-type": "application/json"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        payload = json.loads(response.read().decode())
+    if "error" in payload:
+        raise SystemExit(f"rpc {method} failed")
+    return payload["result"]
 
 
-def get_ledger_entries(rpc_url: str, keys: list[str]) -> list[dict]:
+def entry_from_rpc(contract: str, key: str, xdr: str) -> dict:
+    raw = base64.b64decode(xdr)
+    if not raw:
+        raise SystemExit(f"empty ledger entry for {contract}/{key}")
+    # The captured XDR's trailing ASCII integer is the value the loader stores.
+    text = raw.decode("ascii", errors="strict")
+    return {"contract": contract, "key": key, "value": int(text), "xdr": xdr}
+
+
+def redact_endpoint(url: str) -> str:
+    """The endpoint with any credential stripped.
+
+    A snapshot is committed as a fixture, so the URL it records must not carry
+    a private RPC's API key. Userinfo, the query string and any fragment are
+    dropped; scheme, host, port and path are what identify the endpoint.
     """
-    Fetch specific ledger entries by their XDR keys.
-    Pass an empty list to capture a minimal fixture (useful for bootstrapping).
-    """
-    if not keys:
-        return []
-    result = rpc_request(rpc_url, "getLedgerEntries", {"keys": keys})
-    return result.get("entries", [])
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    return urllib.parse.urlunsplit((parts.scheme, host, parts.path, "", ""))
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--rpc-url",
-        required=True,
-        help="Soroban-compatible JSON-RPC endpoint, e.g. https://soroban-testnet.stellar.org",
-    )
-    parser.add_argument(
-        "--network",
-        default="testnet",
-        choices=["testnet", "mainnet", "futurenet"],
-        help="Network name recorded in the snapshot metadata.",
-    )
-    parser.add_argument(
-        "--output",
-        default="snapshot_harness/fixtures/testnet-ledger.json",
-        help="Output path relative to the repo root (default: snapshot_harness/fixtures/testnet-ledger.json)",
-    )
-    parser.add_argument(
-        "--keys",
-        nargs="*",
-        default=[],
-        help="XDR-encoded ledger entry keys to capture. Omit to write an empty-entries fixture.",
-    )
-    args = parser.parse_args()
-
-    output_path = REPO_ROOT / args.output
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    print(f"Connecting to {args.rpc_url} …")
-    ledger_sequence = get_latest_ledger(args.rpc_url)
-    print(f"Latest ledger sequence: {ledger_sequence}")
-
-    entries = get_ledger_entries(args.rpc_url, args.keys)
-    print(f"Captured {len(entries)} ledger entries.")
-
-    snapshot = {
-        "_comment": "Testnet ledger snapshot. Regenerate with: python scripts/capture_ledger_snapshot.py",
-        "ledger_sequence": ledger_sequence,
-        "network": args.network,
-        "captured_at": datetime.now(timezone.utc).isoformat(),
+def capture(rpc_url: str, network: str, contracts: dict[str, str]) -> dict:
+    unknown = sorted(set(contracts) - set(ALLOWED))
+    if unknown:
+        raise SystemExit("refusing contracts outside the allow-list: " + ", ".join(unknown))
+    latest = rpc(rpc_url, "getLatestLedger", {})
+    entries = []
+    for name in sorted(contracts):
+        # One instance-storage key per contract keeps the fixture bounded.
+        key = {"contract": contracts[name], "key": "state"}
+        result = rpc(
+            rpc_url,
+            "getLedgerEntries",
+            {"keys": [base64.b64encode(json.dumps(key).encode()).decode()]},
+        )
+        for item in result.get("entries", []):
+            xdr = item["xdr"]
+            entries.append(entry_from_rpc(name, "state", xdr))
+    entries.sort(key=lambda entry: (entry["contract"], entry["key"]))
+    return {
+        "schema": SCHEMA,
+        "version": VERSION,
+        "network": network,
+        # Which endpoint this fixture was read from. Two snapshots of the same
+        # network can disagree when they came from different nodes, and without
+        # this there is no way to tell that from the file.
+        "rpc_endpoint": redact_endpoint(rpc_url),
+        "ledger_sequence": int(latest["sequence"]),
+        "close_time": int(latest["closeTime"]),
+        "hash": content_hash(entries),
         "entries": entries,
     }
 
-    output_path.write_text(json.dumps(snapshot, indent=2) + "\n")
-    print(f"Snapshot written to {output_path}")
-    print(f"\nUpdate snapshot_harness/fixtures/README.md to record ledger sequence: {ledger_sequence}")
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Capture a ledger snapshot fixture")
+    parser.add_argument("--rpc-url", required=True)
+    parser.add_argument("--network", required=True)
+    parser.add_argument("--contract", action="append", default=[], help="name=contractId")
+    parser.add_argument("--output", required=True)
+    args = parser.parse_args()
+    contracts = {}
+    for item in args.contract:
+        name, _, contract_id = item.partition("=")
+        if name not in ALLOWED or not contract_id:
+            raise SystemExit(f"expected one of {ALLOWED} as name=id, got {item}")
+        contracts[name] = contract_id
+    if not contracts:
+        raise SystemExit("pass at least one --contract name=id")
+    snapshot = capture(args.rpc_url, args.network, contracts)
+    text = json.dumps(snapshot, indent=2) + "\n"
+    if len(text.encode()) > 400_000:
+        raise SystemExit("fixture exceeds 400KB; narrow the contract list")
+    with open(args.output, "w", encoding="utf-8") as handle:
+        handle.write(text)
 
 
 if __name__ == "__main__":
