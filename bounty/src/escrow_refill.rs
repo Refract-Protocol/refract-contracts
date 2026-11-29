@@ -37,6 +37,7 @@ pub enum EscrowError {
 pub struct ProgramEscrow {
     governance: u64,
     balance: i128,
+    cap: i128,
     rule: Option<RefillRule>,
     cap: i128,
 }
@@ -47,6 +48,7 @@ impl ProgramEscrow {
         Self {
             governance,
             balance: 0,
+            cap: i128::MAX,
             rule: None,
             cap: i128::MAX,
         }
@@ -55,6 +57,11 @@ impl ProgramEscrow {
     /// Current escrow balance.
     pub fn balance(&self) -> i128 {
         self.balance
+    }
+
+    /// The configured maximum the escrow balance may reach.
+    pub fn cap(&self) -> i128 {
+        self.cap
     }
 
     /// The refill rule, if one is set.
