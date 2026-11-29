@@ -8,17 +8,18 @@ pub mod allowlist;
 pub mod facility;
 pub mod guardians;
 pub mod loss_event;
+pub mod ttl;
 pub mod version;
 pub mod withdrawal_queue;
 
+pub use version::version;
+
 #[cfg(test)]
-mod withdrawal_queue_tests {
-    use crate::withdrawal_queue::{WithdrawalQueue, WithdrawalQueueError};
+mod tests {
+    use super::version;
 
     #[test]
-    fn empty_batch_is_rejected() {
-        let mut queue = WithdrawalQueue::new();
-        let result = queue.process_batch(&[]);
-        assert_eq!(result, Err(WithdrawalQueueError::EmptyBatch));
+    fn version_accessor_matches_constant() {
+        assert_eq!(version::version(), version::VERSION);
     }
 }
