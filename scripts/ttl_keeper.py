@@ -53,7 +53,7 @@ def ttl_from_entry(entry):
     return struct.unpack_from(">I", xdr, 40)[0]
 
 
-def query_contract_ttl(rpc_url, contract):
+def query_contract_ttl(rpc_url, contract, ledger=None):
     keys = contract.get("ttl_keys", [])
     if not contract.get("id") or not keys:
         return {
@@ -62,7 +62,8 @@ def query_contract_ttl(rpc_url, contract):
             "remaining_ttl": None,
         }
 
-    ledger = int(rpc_call(rpc_url, "getLatestLedger", {})["sequence"])
+    if ledger is None:
+        ledger = int(rpc_call(rpc_url, "getLatestLedger", {})["sequence"])
     result = rpc_call(rpc_url, "getLedgerEntries", {"keys": keys})
     entries = result.get("entries", [])
     if len(entries) != len(keys):
@@ -189,6 +190,9 @@ def main(argv):
                 result["action"] = "noop"
                 if needs_bump and args.action == "bump":
                     if args.dry_run:
+                        result["would_extend"] = keys_below_threshold(
+                            contract, result, threshold
+                        )
                         result["action"] = "dry_run_bump"
                         result["status"] = "dry_run"
                         log_bump_result(contract["name"], "-", "dry_run")
