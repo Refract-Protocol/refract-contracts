@@ -12,16 +12,16 @@ This suite implements mathematical precision bounds and differential testing bet
 3. **Per-Holder Index Scaling**:
    Large batches (50+ policies) correctly register and index without vector degradation.
 
-### Running the precision analysis
+## Running the analysis
 
-`scripts/numerical_precision_analysis.py` takes no arguments or flags:
+The precision analysis script lives at `scripts/numerical_precision_analysis.py`.
+Run it from the repository root with no additional flags:
 
-```text
+```bash
 python3 scripts/numerical_precision_analysis.py
 ```
 
-The script prints a Markdown table to stdout, one row per built-in
-coverage/days/multiplier case, with the true premium, the prior three-division
-result, the deferred-division result, and the error reduction in stroops and
-basis points. It writes no files, and there is no flag for selecting cases or
-changing output; edit the `cases` list in the script for other inputs.
+The script prints a Markdown table comparing the true floating-point premium,
+the prior three-division integer formulation, and the deferred-division
+optimisation for a set of representative coverage amounts, durations and
+multipliers. It exits `0` on success and writes no files.
