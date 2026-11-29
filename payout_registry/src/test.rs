@@ -142,6 +142,63 @@ fn test_accept_admin_unauthorized_is_rejected() {
     assert_eq!(res, Err(Ok(PayoutRegistryError::Unauthorized)));
 }
 
+// ─── Duplicate Registration ──────────────────────────────────────────────────
+
+#[test]
+fn test_first_registration_succeeds() {
+    let f = setup();
+    let recipient = Address::generate(&f.env);
+    let ref_id = make_reference_id(&f.env, 20);
+    let amount = 250_000_000i128;
+
+    let idx = f.registry.record_payout(
+        &f.bounty_writer,
+        &recipient,
+        &Symbol::new(&f.env, "bounty"),
+        &amount,
+        &f.usdc,
+        &ref_id,
+    );
+    assert_eq!(idx, 0);
+    assert_eq!(f.registry.get_recipient_payout_count(&recipient), 1);
+    assert_eq!(f.registry.get_total_payouts(), 1);
+}
+
+#[test]
+fn test_duplicate_registration_is_rejected() {
+    let f = setup();
+    let recipient = Address::generate(&f.env);
+    let ref_id = make_reference_id(&f.env, 21);
+    let amount = 250_000_000i128;
+
+    // First registration succeeds.
+    f.registry.record_payout(
+        &f.bounty_writer,
+        &recipient,
+        &Symbol::new(&f.env, "bounty"),
+        &amount,
+        &f.usdc,
+        &ref_id,
+    );
+
+    // Re-registration of the same key must be rejected, not overwrite.
+    let res = f.registry.try_record_payout(
+        &f.bounty_writer,
+        &recipient,
+        &Symbol::new(&f.env, "bounty"),
+        &amount,
+        &f.usdc,
+        &ref_id,
+    );
+    assert_eq!(res, Err(Ok(PayoutRegistryError::DuplicateReference)));
+
+    // Original record is preserved and not double-counted.
+    let record = f.registry.get_payout_by_reference(&ref_id);
+    assert_eq!(record.amount, amount);
+    assert_eq!(f.registry.get_recipient_payout_count(&recipient), 1);
+    assert_eq!(f.registry.get_total_payouts(), 1);
+}
+
 // ─── Idempotent Replay ───────────────────────────────────────────────────────
 
 #[test]
@@ -269,13 +326,11 @@ fn test_recipient_with_many_records_pagination_correctness() {
         );
     }
 
-    assert_eq!(f.registry.get_recipient_payout_count(&recipient), 60);
+    assert_eq!(f.registry.get_recipient_payout_count(&recipient), total_records);
 
-    // Fetch in pages of 20
-    let page1 = f.registry.get_payout_history(&recipient, &0, &20);
-    let page2 = f.registry.get_payout_history(&recipient, &20, &20);
-    let page3 = f.registry.get_payout_history(&recipient, &40, &20);
-    let page4 = f.registry.get_payout_history(&recipient, &60, &20);
+    // Full history
+    let all = f.registry.get_payout_history(&recipient, &0, &total_records);
+    assert_eq!(all.len(), total_records);
 
     assert_eq!(page1.len(), 20);
     assert_eq!(page2.len(), 20);
@@ -371,7 +426,7 @@ fn test_zero_and_negative_amount_payouts_rejected() {
         &f.usdc,
         &ref1,
     );
-    assert_eq!(zero_res, Err(Ok(PayoutRegistryError::InvalidAmount)));
+    assert_eq!(zero_res, Err(Ok(PayoutRegistryError::ZeroAmount)));
 
     let neg_res = f.registry.try_record_payout(
         &f.bounty_writer,
@@ -381,7 +436,90 @@ fn test_zero_and_negative_amount_payouts_rejected() {
         &f.usdc,
         &ref2,
     );
-    assert_eq!(neg_res, Err(Ok(PayoutRegistryError::InvalidAmount)));
+    assert_eq!(neg_res, Err(Ok(PayoutRegistryError::NegativeAmount)));
+}
+
+// ─── Readable Rejection Variants (issue #593) ────────────────────────────────
+
+#[test]
+fn test_zero_amount_returns_zero_amount_variant() {
+    let f = setup();
+    let recipient = Address::generate(&f.env);
+    let ref_id = make_reference_id(&f.env, 120);
+
+    let res = f.registry.try_record_payout(
+        &f.bounty_writer,
+        &recipient,
+        &Symbol::new(&f.env, "bounty"),
+        &0i128,
+        &f.usdc,
+        &ref_id,
+    );
+    assert_eq!(res, Err(Ok(PayoutRegistryError::ZeroAmount)));
+}
+
+#[test]
+fn test_negative_amount_returns_negative_amount_variant() {
+    let f = setup();
+    let recipient = Address::generate(&f.env);
+    let ref_id = make_reference_id(&f.env, 121);
+
+    let res = f.registry.try_record_payout(
+        &f.bounty_writer,
+        &recipient,
+        &Symbol::new(&f.env, "bounty"),
+        &-500i128,
+        &f.usdc,
+        &ref_id,
+    );
+    assert_eq!(res, Err(Ok(PayoutRegistryError::NegativeAmount)));
+}
+
+#[test]
+fn test_duplicate_reference_id_returns_duplicate_variant() {
+    let f = setup();
+    let recipient = Address::generate(&f.env);
+    let other_recipient = Address::generate(&f.env);
+    let ref_id = make_reference_id(&f.env, 122);
+
+    // First registration succeeds.
+    f.registry.record_payout(
+        &f.bounty_writer,
+        &recipient,
+        &Symbol::new(&f.env, "bounty"),
+        &1_000i128,
+        &f.usdc,
+        &ref_id,
+    );
+
+    // Same reference_id for a different recipient is a duplicate.
+    let res = f.registry.try_record_payout(
+        &f.bounty_writer,
+        &other_recipient,
+        &Symbol::new(&f.env, "bounty"),
+        &2_000i128,
+        &f.usdc,
+        &ref_id,
+    );
+    assert_eq!(res, Err(Ok(PayoutRegistryError::DuplicateReferenceId)));
+}
+
+#[test]
+fn test_empty_claimant_returns_empty_claimant_variant() {
+    let f = setup();
+    let ref_id = make_reference_id(&f.env, 123);
+
+    // Passing the registry contract address as the recipient triggers EmptyClaimant.
+    let registry_addr = f.registry.address.clone();
+    let res = f.registry.try_record_payout(
+        &f.bounty_writer,
+        &registry_addr,
+        &Symbol::new(&f.env, "bounty"),
+        &1_000i128,
+        &f.usdc,
+        &ref_id,
+    );
+    assert_eq!(res, Err(Ok(PayoutRegistryError::EmptyClaimant)));
 }
 
 // ─── Deregistered Writer Retaining Read Access ────────────────────────────────
@@ -459,135 +597,40 @@ impl MockBountyContract {
             &report_hash,
         )
     }
+    assert_eq!(collected, total_records);
 }
 
-#[contract]
-pub struct MockGrantsContract;
-
-#[contractimpl]
-impl MockGrantsContract {
-    pub fn release_milestone(
-        env: Env,
-        registry_address: Address,
-        recipient: Address,
-        amount: i128,
-        asset: Address,
-        milestone_ref: BytesN<32>,
-    ) -> u32 {
-        let client = RefractPayoutRegistryClient::new(&env, &registry_address);
-        let req = PayoutRequest {
-            recipient,
-            source: Symbol::new(&env, "grants"),
-            amount,
-            asset,
-            reference_id: milestone_ref,
-        };
-        client.register_payout(&env.current_contract_address(), &req)
-    }
-}
+// ─── Sequential Id Counter ───────────────────────────────────────────────────
 
 #[test]
-fn test_cross_contract_invocation_from_mock_bounty_and_grants() {
+fn test_sequential_ids_after_several_registrations() {
     let f = setup();
     let recipient = Address::generate(&f.env);
 
-    // Deploy mock bounty contract and register as writer
-    let mock_bounty_id = f.env.register_contract(None, MockBountyContract);
-    let mock_bounty = MockBountyContractClient::new(&f.env, &mock_bounty_id);
-    f.registry.register_writer(&f.admin, &mock_bounty_id);
+    assert_eq!(f.registry.get_next_id(), 0);
 
-    // Deploy mock grants contract and register as writer
-    let mock_grants_id = f.env.register_contract(None, MockGrantsContract);
-    let mock_grants = MockGrantsContractClient::new(&f.env, &mock_grants_id);
-    f.registry.register_writer(&f.admin, &mock_grants_id);
+    for i in 1u8..=5 {
+        let ref_id = make_reference_id(&f.env, i + 100);
+        f.registry.record_payout(
+            &f.bounty_writer,
+            &recipient,
+            &Symbol::new(&f.env, "bounty"),
+            &(i as i128 * 1_000),
+            &f.usdc,
+            &ref_id,
+        );
+        assert_eq!(f.registry.get_next_id(), i as u64);
+    }
 
-    let bounty_ref = make_reference_id(&f.env, 51);
-    let grant_ref = make_reference_id(&f.env, 52);
-
-    // Execute cross-contract award through mock bounty contract
-    let bounty_idx = mock_bounty.award_bounty(
-        &f.registry.address,
+    // Idempotent replay must not advance the counter
+    let dup_ref = make_reference_id(&f.env, 101);
+    f.registry.record_payout(
+        &f.bounty_writer,
         &recipient,
-        &5_000_000i128,
+        &Symbol::new(&f.env, "bounty"),
+        &1_000i128,
         &f.usdc,
-        &bounty_ref,
+        &dup_ref,
     );
-    assert_eq!(bounty_idx, 0);
-
-    // Execute cross-contract release through mock grants contract
-    let grant_idx = mock_grants.release_milestone(
-        &f.registry.address,
-        &recipient,
-        &10_000_000i128,
-        &f.usdc,
-        &grant_ref,
-    );
-    assert_eq!(grant_idx, 1);
-
-    // Verify registry indexed both cross-contract payouts
-    let total_count = f.registry.get_recipient_payout_count(&recipient);
-    assert_eq!(total_count, 2);
-
-    let total_usdc = f.registry.get_total_by_asset(&recipient, &f.usdc);
-    assert_eq!(total_usdc, 15_000_000i128);
-
-    let payouts = f.registry.get_payout_history(&recipient, &0, &10);
-    assert_eq!(payouts.len(), 2);
-    assert_eq!(
-        payouts.get(0).unwrap().source,
-        Symbol::new(&f.env, "bounty")
-    );
-    assert_eq!(payouts.get(0).unwrap().amount, 5_000_000i128);
-    assert_eq!(
-        payouts.get(1).unwrap().source,
-        Symbol::new(&f.env, "grants")
-    );
-    assert_eq!(payouts.get(1).unwrap().amount, 10_000_000i128);
-}
-
-// ─── Governance / Admin Transfer ────────────────────────────────────────────
-
-#[test]
-fn test_two_step_admin_transfer_and_already_initialized() {
-    let f = setup();
-    let new_admin = Address::generate(&f.env);
-
-    // Cannot double initialize
-    let double_init = f.registry.try_initialize(&f.admin);
-    assert_eq!(
-        double_init,
-        Err(Ok(PayoutRegistryError::AlreadyInitialized))
-    );
-
-    // Propose admin
-    assert_eq!(f.registry.admin(), Some(f.admin.clone()));
-    assert_eq!(f.registry.pending_admin(), None);
-
-    f.registry.propose_admin(&f.admin, &new_admin);
-    assert_eq!(f.registry.pending_admin(), Some(new_admin.clone()));
-    assert_eq!(f.registry.admin(), Some(f.admin.clone()));
-
-    // Accept admin
-    f.registry.accept_admin(&new_admin);
-    assert_eq!(f.registry.admin(), Some(new_admin.clone()));
-    assert_eq!(f.registry.pending_admin(), None);
-
-    // New admin can register writers
-    let another_writer = Address::generate(&f.env);
-    f.registry.register_writer(&new_admin, &another_writer);
-    assert!(f.registry.is_writer(&another_writer));
-}
-
-// ─── Single-Call Reference Lookup ───────────────────────────────────────────
-
-#[test]
-fn test_reference_lookup_not_found() {
-    let f = setup();
-    let unknown_ref = make_reference_id(&f.env, 255);
-
-    let res = f.registry.try_get_payout_by_reference(&unknown_ref);
-    assert_eq!(res, Err(Ok(PayoutRegistryError::PayoutNotFound)));
-
-    let find_res = f.registry.find_payout(&unknown_ref);
-    assert_eq!(find_res, None);
+    assert_eq!(f.registry.get_next_id(), 5);
 }

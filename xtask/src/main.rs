@@ -138,6 +138,9 @@
 //   cargo xtask budget-check --update  — re-measure and rewrite the ceilings
 //                                        (measured + headroom_pct), keeping
 //                                        each entry's rationale
+//
+// Running `cargo xtask` with no arguments prints the task list below and
+// exits non-zero (issue #527).
 // =============================================================================
 
 // clippy.toml bans unwrap/expect for on-chain contract code; this is a host
@@ -145,7 +148,9 @@
 #![allow(clippy::disallowed_methods)]
 
 pub mod operator;
+pub mod legacy_migration;
 
+use operator::OperatorError;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -160,31 +165,93 @@ const BUDGET_CRATES: &[&str] = &[
     "refract-treasury",
 ];
 
+/// Plain-text, one-task-per-line list for `cargo xtask` with no arguments.
+fn top_level_help() -> &'static str {
+    "Available tasks (cargo xtask <task> [options]):\n\
+     authz-matrix - Check that every state-mutating entrypoint has an authorization test.\n\
+     budget-check - Compare measured resource usage with resource_budgets.json.\n\
+     operator - Run a backstop, bounty, grants or treasury operator subcommand.\n\
+     backstop - Run a backstop operator subcommand (operator backstop ...).\n\
+     bounty - Run a bounty operator subcommand (operator bounty ...).\n\
+     grants - Run a grants operator subcommand (operator grants ...).\n\
+     treasury - Run a treasury operator subcommand (operator treasury ...).\n"
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        None => {
+            print!("{}", top_level_help());
+            process::exit(2);
+        }
+        Some("--help" | "-h" | "help") => print!("{}", top_level_help()),
         Some("authz-matrix") => authz_matrix(),
         Some("budget-check") => budget_check(args.iter().any(|a| a == "--update")),
-        Some("operator" | "backstop" | "bounty" | "grants" | "treasury") => run_operator(&args),
+        Some(domain @ ("operator" | "backstop" | "bounty" | "grants" | "treasury")) => {
+            if args
+                .iter()
+                .any(|a| a == "--help" || a == "-h" || a == "help")
+            {
+                let (given_domain, action) = operator_help_filter(&args, domain);
+                print!("{}", operator::help_text(given_domain, action));
+            } else {
+                run_operator(&args);
+            }
+        }
         _ => {
-            eprintln!(
-                "usage: cargo xtask <authz-matrix | budget-check [--update] | \
-                 backstop|bounty|grants|treasury <subcommand> [options]>"
-            );
+            print_usage();
             process::exit(2);
         }
     }
 }
 
+/// Resolve which subcommand a `--help` invocation is asking about.
+fn operator_help_filter<'a>(
+    args: &'a [String],
+    domain: &'a str,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let slices = if domain == "operator" {
+        &args[1..]
+    } else {
+        args
+    };
+    let given_domain = slices
+        .first()
+        .map(String::as_str)
+        .filter(|s| *s != "help" && *s != "--help" && *s != "-h");
+    let action = slices
+        .get(1)
+        .map(String::as_str)
+        .filter(|s| *s != "help" && *s != "--help" && *s != "-h");
+    (given_domain, action)
+}
+
 fn run_operator(args: &[String]) {
+    let label = operator::command_label(args);
     let (cmd, custom_dir, json_output) =
-        operator::parse_operator_args(args).unwrap_or_else(|e| fatal(&e.to_string()));
+        operator::parse_operator_args(args).unwrap_or_else(|e| fatal_operator(&label, &e));
     let deployments_dir = custom_dir.unwrap_or_else(|| repo_root().join("deployments"));
-    let plan = operator::build_plan(&cmd, &deployments_dir)
-        .unwrap_or_else(|e| fatal(&e.to_string()));
+    let plan =
+        operator::build_plan(&cmd, &deployments_dir).unwrap_or_else(|e| fatal_operator(&label, &e));
     let output =
-        operator::execute_plan(&plan, json_output).unwrap_or_else(|e| fatal(&e.to_string()));
+        operator::execute_plan(&plan, json_output).unwrap_or_else(|e| fatal_operator(&label, &e));
     print!("{output}");
+    // Machine-readable output stays parseable; human output always ends with
+    // one confirmation line so a screen reader can tell the run finished.
+    if !json_output {
+        let outcome = if plan.dry_run {
+            "dry run completed"
+        } else {
+            "completed successfully"
+        };
+        println!("{label}: {outcome}");
+    }
+}
+
+/// Report the error's own Display text, prefixed with the subcommand name.
+fn fatal_operator(label: &str, error: &OperatorError) -> ! {
+    eprintln!("{}", operator::described_error(label, error));
+    process::exit(1);
 }
 
 fn authz_matrix() {
@@ -357,10 +424,76 @@ fn measure(root: &PathBuf) -> Measurements {
 }
 
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    // Start one level above CARGO_MANIFEST_DIR (which is xtask/) because the
+    // workspace root is the parent of the xtask crate, not xtask itself.
+    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let start = xtask_dir
         .parent()
-        .expect("xtask lives inside the workspace")
-        .to_path_buf()
+        .map(|p| p.to_path_buf())
+        .unwrap_or(xtask_dir.clone());
+    find_workspace_root(start).unwrap_or_else(|e| fatal(&e))
+}
+
+/// Walk up from `start` until a directory containing `Cargo.toml` is found.
+/// Returns an error message naming the path that was searched if no root is
+/// found, so a contributor running `cargo xtask` from an unexpected location
+/// sees a clear message rather than a panic backtrace.
+pub fn find_workspace_root(start: PathBuf) -> Result<PathBuf, String> {
+    let mut dir = start.as_path();
+    loop {
+        if dir.join("Cargo.toml").exists() {
+            return Ok(dir.to_path_buf());
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent,
+            None => {
+                return Err(format!(
+                    "workspace root not found: no Cargo.toml found above '{}'",
+                    start.display()
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_workspace_root;
+    use std::path::PathBuf;
+
+    #[test]
+    fn find_workspace_root_errors_on_path_without_cargo_toml() {
+        // Use a temp directory guaranteed to have no Cargo.toml.
+        let tmp = std::env::temp_dir().join("xtask_test_no_manifest");
+        let _ = std::fs::create_dir_all(&tmp);
+        let result = find_workspace_root(tmp.clone());
+        assert!(
+            result.is_err(),
+            "expected Err for path without Cargo.toml, got Ok"
+        );
+        let msg = result.unwrap_err();
+        assert!(
+            msg.contains("workspace root not found"),
+            "error message should name the problem; got: {msg}"
+        );
+        assert!(
+            msg.contains(&tmp.display().to_string()),
+            "error message should include the searched path; got: {msg}"
+        );
+    }
+
+    #[test]
+    fn find_workspace_root_succeeds_from_xtask_dir() {
+        // CARGO_MANIFEST_DIR points into the workspace, so the root is a parent.
+        let start = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let result = find_workspace_root(start);
+        assert!(result.is_ok(), "expected Ok from workspace dir, got: {:?}", result);
+        let root = result.unwrap();
+        assert!(
+            root.join("Cargo.toml").exists(),
+            "returned root {root:?} has no Cargo.toml"
+        );
+    }
 }
 
 fn fatal(msg: &str) -> ! {
