@@ -206,9 +206,13 @@ mod test {
         );
         assert_eq!(
             RefractError::from_invoke_result(
-                Err(InvokeError::Contract(7)),
+                Err(InvokeError::Contract(4)),
                 RefractError::InvalidState
             ),
+            RefractError::InvalidState
+        );
+        assert_eq!(
+            RefractError::from_invoke_result(Err(InvokeError::Abort), RefractError::InvalidState),
             RefractError::InvalidState
         );
     }
