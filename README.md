@@ -226,3 +226,6 @@ We welcome contributors — see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and our [
 
 <!-- handsoff-issue-514 -->
 - #514: Oracle price feed treats a stale timestamp as fresh
+
+<!-- handsoff-issue-717 -->
+- #717: `cargo xtask` has no discoverable entry point for new contributors
