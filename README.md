@@ -226,3 +226,6 @@ We welcome contributors — see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and our [
 
 <!-- handsoff-issue-514 -->
 - #514: Oracle price feed treats a stale timestamp as fresh
+
+<!-- handsoff-issue-720 -->
+- #720: `scripts/deploy.py` accepts a network name that is not in `deployments/`
