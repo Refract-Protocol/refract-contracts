@@ -37,6 +37,10 @@ CI runs this command and prints every scenario table.
 | Haircut | each withdrawal receives exactly the current quote | exact |
 | Coverage ratio | `capital * 1e7 / exposure`, reported and asserted per scenario | per scenario |
 
+When an invariant fails, the harness panics with a message that names the
+invariant (using the identifiers in the table above) together with the
+offending input values, so a CI failure can be diagnosed from the log alone.
+
 ## Scenarios
 
 | Scenario | What it shows |
@@ -108,8 +112,6 @@ epoch | step                                         |    capital |     shares |
     2 | oracle price 9000000                         |     254000 |     250000 |         0 |    1.0160000 |  0.2540000
     2 | depeg claim 100000: bs 100000 unc 0          |     154000 |     250000 |         0 |    0.6160000 |  0.1540000
     5 | premium 20000 HALTED (stale)                 |     154000 |     250000 |         0 |    0.6160000 |  0.1540000
-    6 | premium 20000 HALTED (stale)                 |     154000 |     250000 |         0 |    0.6160000 |  0.1540000
-    7 | premium 20000 HALTED (stale)                 |     154000 |     250000 |         0 |    0.6160000 |  0.1540000
-    8 | oracle price 10000000                        |     154000 |     250000 |         0 |    0.6160000 |  0.1540000
-    8 | premium 20000 -> cut 4000                    |     158000 |     250000 |         0 |    0.6320000 |  0.1580000
-```
+    6 | premium 20000 HALTED (stale)                 |     154000 |     250000 |         0 |    0.61600
+
+/* … truncated 377 chars — edit only what you need near the top … */
