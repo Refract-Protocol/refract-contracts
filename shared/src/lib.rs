@@ -16,10 +16,25 @@ pub use version::version;
 
 #[cfg(test)]
 mod tests {
+    use super::guardians::{self, GuardianError};
     use super::version;
 
     #[test]
     fn version_accessor_matches_constant() {
         assert_eq!(version::version(), version::VERSION);
+    }
+
+    #[test]
+    fn removing_unknown_guardian_returns_error_and_leaves_set_unchanged() {
+        let mut set = guardians::GuardianSet::new();
+        set.add(1).unwrap();
+        set.add(2).unwrap();
+
+        let result = set.remove(3);
+        assert_eq!(result, Err(GuardianError::UnknownGuardian));
+        assert_eq!(set.len(), 2);
+        assert!(set.contains(1));
+        assert!(set.contains(2));
+        assert!(!set.contains(3));
     }
 }
