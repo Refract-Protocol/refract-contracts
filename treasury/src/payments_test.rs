@@ -117,6 +117,32 @@ fn non_positive_amount_is_rejected() {
         .is_err());
 }
 
+#[test]
+fn non_allowlisted_recipient_returns_specific_allowlist_error() {
+    let s = setup();
+    let requester = Address::generate(&s.env);
+    let payee = Address::generate(&s.env);
+
+    // Enable the recipient allowlist without adding `payee` to it.
+    s.client.set_recipient_allowlist_enabled(&s.admin, &true);
+
+    let id = s
+        .client
+        .submit_payment_request(&requester, &payee, &s.token, &200, &purpose(&s.env));
+    s.client.approve_payment_request(&s.admin, &id);
+
+    let err = s
+        .client
+        .try_execute_payment_request(&s.admin, &id)
+        .expect_err("non-allowlisted recipient must be rejected");
+
+    assert_eq!(
+        err,
+        Ok(crate::TreasuryError::RecipientNotAllowlisted(payee.clone())),
+        "rejection must surface the specific allowlist error with the rejected address"
+    );
+}
+
 #[soroban_sdk::contract]
 pub struct HostileTreasuryToken;
 
@@ -231,4 +257,3 @@ fn reentrant_payment_execution_during_token_transfer_is_rejected() {
         PaymentStatus::Executed
     );
 }
-

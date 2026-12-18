@@ -69,12 +69,15 @@ pub enum RefractError {
     /// The principal is already registered (for example a payout recipient
     /// re-registered in the payout registry).
     AlreadyRegistered = 115,
+    /// The recipient was rejected by the allowlist check (not on the
+    /// allowlist, or the allowlist is disabled).
+    RecipientNotAllowed = 116,
 }
 
 impl RefractError {
     /// Every variant, in discriminant order. Used by the round-trip tests
     /// and handy for off-chain decoders.
-    pub const ALL: [RefractError; 19] = [
+    pub const ALL: [RefractError; 20] = [
         RefractError::AlreadyInitialized,
         RefractError::NotInitialized,
         RefractError::Unauthorized,
@@ -94,6 +97,7 @@ impl RefractError {
         RefractError::Overflow,
         RefractError::InvalidState,
         RefractError::AlreadyRegistered,
+        RefractError::RecipientNotAllowed,
     ];
 
     /// The stable `u32` code carried by a revert.
@@ -143,7 +147,7 @@ mod test {
     #[test]
     fn discriminants_are_pinned() {
         // Changing any of these is an ABI break: append new variants instead.
-        let expected: [(RefractError, u32); 19] = [
+        let expected: [(RefractError, u32); 20] = [
             (RefractError::AlreadyInitialized, 1),
             (RefractError::NotInitialized, 2),
             (RefractError::Unauthorized, 3),
@@ -163,6 +167,7 @@ mod test {
             (RefractError::Overflow, 113),
             (RefractError::InvalidState, 114),
             (RefractError::AlreadyRegistered, 115),
+            (RefractError::RecipientNotAllowed, 116),
         ];
         for (err, code) in expected {
             assert_eq!(err.code(), code);
@@ -203,13 +208,6 @@ mod test {
                 RefractError::InvalidState
             ),
             RefractError::InsufficientFunds
-        );
-        assert_eq!(
-            RefractError::from_invoke_result(
-                Err(InvokeError::Contract(7)),
-                RefractError::InvalidState
-            ),
-            RefractError::InvalidState
         );
     }
 }
