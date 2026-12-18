@@ -126,3 +126,34 @@ macro_rules! impl_access_control {
         }
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::RefractError;
+    use soroban_sdk::Vec;
+
+    /// Every `RefractError` variant must map to a distinct, stable numeric
+    /// code so callers can identify failures unambiguously.
+    #[test]
+    fn error_codes_are_distinct() {
+        let variants = [
+            RefractError::Unauthorized,
+            RefractError::NotAdmin,
+            RefractError::Paused,
+            RefractError::InvalidAmount,
+            RefractError::InsufficientBalance,
+            RefractError::NotFound,
+            RefractError::AlreadyExists,
+            RefractError::InvalidState,
+            RefractError::InvalidInput,
+            RefractError::Overflow,
+        ];
+
+        let mut seen: Vec<u32> = Vec::new(&soroban_sdk::Env::default());
+        for variant in variants.iter() {
+            let code = variant.code();
+            assert!(!seen.contains(code), "duplicate error code {code}");
+            seen.push_back(code);
+        }
+    }
+}
