@@ -91,7 +91,7 @@ def main():
                             ok, info = check_external_link(target)
                         except Exception as exc:  # noqa: BLE001 - malformed URL or parse error
                             checked_external[target] = (False, f"Malformed URL: {exc}")
-                            broken_links.append((rel_path, target, f"Malformed URL: {exc}"))
+                            broken_links.append((rel_path, line_no, target, f"Malformed URL: {exc}"))
                             continue
                         checked_external[target] = (ok, info)
                         if info:
@@ -108,7 +108,7 @@ def main():
     if broken_links:
         print(f"\nFound {len(broken_links)} broken link(s):")
         for src, line_no, target, reason in broken_links:
-            print(f"  {src}:{line_no}: {target} ({reason})")
+            print(f"{src}:{line_no}: {target} ({reason})")
         sys.exit(1)
     else:
         print("All markdown cross-references and links verified successfully!")

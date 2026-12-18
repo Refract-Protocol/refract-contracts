@@ -19,3 +19,14 @@ This repository enforces static-analysis gates targeting common Soroban and `#![
 ```bash
 python3 scripts/check_soroban_footguns.py
 ```
+
+## Audit Report Format
+`scripts/audit.py` emits a plain-ASCII report (no ANSI escapes) grouped by finding category. Each category is introduced by a heading line such as `== arithmetic ==`, followed by its findings one per line, and the report ends with a single summary line stating the total number of findings:
+
+```
+== arithmetic ==
+...
+== authorization ==
+...
+Total findings: 3
+```
