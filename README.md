@@ -226,3 +226,6 @@ We welcome contributors — see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and our [
 
 <!-- handsoff-issue-514 -->
 - #514: Oracle price feed treats a stale timestamp as fresh
+
+<!-- handsoff-issue-709 -->
+- #709: `pool::pricing` returns a quote for a deposit of zero tokens
