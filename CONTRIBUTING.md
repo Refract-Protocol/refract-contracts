@@ -46,6 +46,17 @@ cargo test          # quick local loop; should pass on a clean checkout
 5. Open a PR against `main` and fill in the template at
    [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md).
 
+## Lint and dependency configuration
+
+Two config files at the repository root change how the local gate behaves:
+
+- [`clippy.toml`](./clippy.toml) — configures the lint thresholds used by the
+  clippy invocation in CI. If a clippy failure looks like it comes from a
+  threshold rather than your code, check this file.
+- [`deny.toml`](./deny.toml) — configures the supply-chain and licence checks
+  that must be run when dependencies change. If `cargo deny check` fails on a
+  licence, source, or version policy, this is the file to look at.
+
 ## Coding standards
 
 - Code is `#![no_std]`; **never** introduce floating-point arithmetic. Use 1e7
