@@ -10,8 +10,9 @@ Scans contract logic (excluding test modules) for:
 Exit-code contract:
   0 — no findings; all scanned contract logic satisfies Soroban safety
       invariants.
-  1 — at least one finding was reported, or the fixture verification step
-      failed.  CI must treat exit code 1 as a gate failure.
+  1 — at least one finding was reported, a contract file could not be
+      parsed, or the fixture verification step failed.  CI must treat
+      exit code 1 as a gate failure.
 """
 
 import os
@@ -25,6 +26,7 @@ ALLOWLIST = {
     ("pool/src/lib.rs", "DataKey::PoolConfig"): "Guaranteed initialized by assert_initialized()",
     ("policy/src/lib.rs", "DataKey::PoolContract"): "Guaranteed initialized by initialize()",
 }
+
 
 def scan_file(file_path):
     violations = []
@@ -77,6 +79,7 @@ def scan_file(file_path):
 
     return violations
 
+
 def test_on_fixtures():
     print("Testing static analysis gate on deliberate violation fixture...")
     fixture_path = os.path.join("tests", "fixtures", "footgun_sample.rs")
@@ -90,6 +93,7 @@ def test_on_fixtures():
             return False
     return True
 
+
 def main() -> int:
     print("=== Refract Contracts: Soroban Static Analysis Gate ===")
 
@@ -100,6 +104,7 @@ def main() -> int:
     # 2. Scan core contracts
     crates = ["pool", "policy", "oracle", "backstop", "bounty", "treasury"]
     total_violations = 0
+    parse_failures = 0
 
     for crate in crates:
         src_dir = os.path.join(crate, "src")
@@ -107,7 +112,12 @@ def main() -> int:
             for file in files:
                 if file.endswith(".rs") and "test" not in file:
                     path = os.path.join(root, file)
-                    violations = scan_file(path)
+                    try:
+                        violations = scan_file(path)
+                    except (SyntaxError, UnicodeDecodeError, OSError) as exc:
+                        print(f"\n[PARSE ERROR] {path}: {exc}")
+                        parse_failures += 1
+                        continue
                     if violations:
                         print(f"\nViolations in {path}:")
                         for v in violations:
@@ -117,6 +127,9 @@ def main() -> int:
                         print(f"  [OK] {path}: clean (0 footguns)")
 
     print(f"\nStatic analysis complete. Total unresolved violations: {total_violations}")
+    if parse_failures > 0:
+        print(f"CI Gate Failed: {parse_failures} contract file(s) could not be parsed.")
+        return 1
     if total_violations > 0:
         print("CI Gate Failed: Please replace panics with typed errors or update allowlist.")
         return 1
