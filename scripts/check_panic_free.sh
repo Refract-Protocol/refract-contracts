@@ -54,7 +54,7 @@ fi
 violations=0
 
 for dir in "${SCAN_DIRS[@]}"; do
-  [[ -d "$ROOT_DIR/$dir" ]] || continue
+  [[ -d "$ROOT/$dir" ]] || continue
   while IFS= read -r hit; do
     [[ -z "$hit" ]] && continue
     rel_path="${hit%%:*}"
@@ -70,8 +70,8 @@ for dir in "${SCAN_DIRS[@]}"; do
         "$rel_path" "$line_no" "$matched"
       violations=$((violations + 1))
     fi
-  done < <(grep -rnE --include='*.rs' "$PATTERN" "$ROOT_DIR/$dir" 2>/dev/null \
-    | sed "s|^$ROOT_DIR/||" || true)
+  done < <(grep -rnE --include='*.rs' "$PATTERN" "$ROOT/$dir" 2>/dev/null \
+    | sed "s|^$ROOT/||" || true)
 done
 
 if (( violations > 0 )); then
