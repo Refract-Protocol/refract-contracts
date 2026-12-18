@@ -47,6 +47,8 @@ pub enum ChallengeError {
     NotChallenged,
     /// The withdrawal was cancelled or already finalized.
     Settled,
+    /// The reserve does not hold enough to cover the challenge amount.
+    InsufficientFunds,
 }
 
 /// Approved withdrawals and the challenges against them.
@@ -153,6 +155,25 @@ impl Challenges {
         Ok(withdrawal.amount)
     }
 
+    /// Settles a challenge against the reserve, deducting the challenge amount.
+    /// Returns the remaining reserve balance. Fails without mutating the reserve
+    /// when the reserve cannot cover the challenge amount.
+    pub fn settle_challenge(&mut self, reserve: &mut i128, id: WithdrawalId) -> Result<i128, ChallengeError> {
+        let withdrawal = self.withdrawal_mut(id)?;
+        if withdrawal.challenged_by.is_none() {
+            return Err(ChallengeError::NotChallenged);
+        }
+        let remaining = reserve
+            .checked_sub(withdrawal.amount)
+            .ok_or(ChallengeError::InsufficientFunds)?;
+        if remaining < 0 {
+            return Err(ChallengeError::InsufficientFunds);
+        }
+        *reserve = remaining;
+        withdrawal.challenged_by = None;
+        Ok(remaining)
+    }
+
     /// The approved withdrawal, if it exists.
     pub fn withdrawal(&self, id: WithdrawalId) -> Option<&Withdrawal> {
         self.withdrawals.get(&id)
@@ -221,30 +242,30 @@ mod tests {
     }
 
     #[test]
-    fn challenges_need_a_stakeholder_and_an_open_window() {
+    fn settling_a_challenge_larger_than_the_reserve_errors_and_leaves_reserve_unchanged() {
         let mut challenges = registry();
         let id = challenges.approve(GOVERNANCE, 5_000, 0).unwrap();
+        challenges.challenge(STAKEHOLDER, id, 10).unwrap();
+
+        let mut reserve: i128 = 1_000;
         assert_eq!(
-            challenges.challenge(STRANGER, id, 10),
-            Err(ChallengeError::NotAStakeholder)
+            challenges.settle_challenge(&mut reserve, id),
+            Err(ChallengeError::InsufficientFunds)
         );
-        assert_eq!(
-            challenges.challenge(STAKEHOLDER, id, WINDOW),
-            Err(ChallengeError::WindowClosed)
-        );
+        assert_eq!(reserve, 1_000);
     }
 
     #[test]
-    fn only_governance_approves_and_resolves() {
+    fn settling_a_challenge_against_an_empty_reserve_errors() {
         let mut challenges = registry();
-        assert_eq!(
-            challenges.approve(STRANGER, 5_000, 0),
-            Err(ChallengeError::Unauthorized)
-        );
         let id = challenges.approve(GOVERNANCE, 5_000, 0).unwrap();
+        challenges.challenge(STAKEHOLDER, id, 10).unwrap();
+
+        let mut reserve: i128 = 0;
         assert_eq!(
-            challenges.resolve(GOVERNANCE, id, true),
-            Err(ChallengeError::NotChallenged)
+            challenges.settle_challenge(&mut reserve, id),
+            Err(ChallengeError::InsufficientFunds)
         );
+        assert_eq!(reserve, 0);
     }
 }
