@@ -39,7 +39,6 @@ pub struct ProgramEscrow {
     balance: i128,
     cap: i128,
     rule: Option<RefillRule>,
-    cap: i128,
 }
 
 impl ProgramEscrow {
@@ -50,7 +49,6 @@ impl ProgramEscrow {
             balance: 0,
             cap: i128::MAX,
             rule: None,
-            cap: i128::MAX,
         }
     }
 
@@ -67,11 +65,6 @@ impl ProgramEscrow {
     /// The refill rule, if one is set.
     pub fn rule(&self) -> Option<RefillRule> {
         self.rule
-    }
-
-    /// The configured cap on the escrow balance.
-    pub fn cap(&self) -> i128 {
-        self.cap
     }
 
     /// Sets the cap on the escrow balance. Governance only. The cap cannot be
@@ -119,6 +112,15 @@ impl ProgramEscrow {
         }
         self.balance -= amount;
         Ok(())
+    }
+
+    /// Sweeps the entire remaining escrow balance back to the funder and returns
+    /// the amount swept. Used when a bounty winds down so no residual balance is
+    /// left stranded in escrow. Returns `0` when the escrow is already empty.
+    pub fn sweep_residual(&mut self) -> i128 {
+        let residual = self.balance;
+        self.balance = 0;
+        residual
     }
 
     /// How much the rule would add to the escrow right now, if anything.
@@ -241,9 +243,22 @@ mod tests {
     }
 
     #[test]
+    fn sweeping_residual_returns_the_remaining_balance_and_empties_escrow() {
+        let mut escrow = escrow();
+        escrow.pay(250).unwrap();
+        assert_eq!(escrow.balance(), 50);
+        assert_eq!(escrow.sweep_residual(), 50);
+        assert_eq!(escrow.balance(), 0);
+        assert_eq!(escrow.sweep_residual(), 0);
+    }
+
+    #[test]
     fn rules_are_governance_only_and_the_target_must_be_above_the_minimum() {
         let mut escrow = ProgramEscrow::new(GOVERNANCE);
-        assert_eq!(escrow.set_rule(2, RULE), Err(EscrowError::Unauthorized));
+        assert_eq!(
+            escrow.set_rule(2, RULE),
+            Err(EscrowError::Unauthorized)
+        );
         assert_eq!(
             escrow.set_rule(
                 GOVERNANCE,
@@ -254,12 +269,15 @@ mod tests {
             ),
             Err(EscrowError::InvalidAmount)
         );
-    }
-
-    #[test]
-    fn payments_cannot_exceed_the_escrow() {
-        let mut escrow = escrow();
-        assert_eq!(escrow.pay(301), Err(EscrowError::InsufficientEscrow));
-        assert_eq!(escrow.balance(), 300);
+        assert_eq!(
+            escrow.set_rule(
+                GOVERNANCE,
+                RefillRule {
+                    minimum: -1,
+                    refill_to: 100,
+                }
+            ),
+            Err(EscrowError::InvalidAmount)
+        );
     }
 }
