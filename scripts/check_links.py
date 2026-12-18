@@ -8,6 +8,12 @@ Scope:
 A single malformed URL is reported as a broken link (with its source file) and
 does not abort the run.  The checker exits non-zero when any link — malformed
 or unreachable — is reported.
+
+Usage:
+    python3 scripts/check_links.py [--skip-external]
+
+Broken links are printed as `path/to/file.md:LINE: target (reason)` so the
+output can be copy-pasted into a terminal or editor to jump to the source.
 """
 
 import argparse
@@ -91,7 +97,7 @@ def main():
                             ok, info = check_external_link(target)
                         except Exception as exc:  # noqa: BLE001 - malformed URL or parse error
                             checked_external[target] = (False, f"Malformed URL: {exc}")
-                            broken_links.append((rel_path, target, f"Malformed URL: {exc}"))
+                            broken_links.append((rel_path, line_no, target, f"Malformed URL: {exc}"))
                             continue
                         checked_external[target] = (ok, info)
                         if info:
