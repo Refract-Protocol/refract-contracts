@@ -24,3 +24,10 @@ Any PR upgrading `soroban-sdk` must pass the verification gate (`python3 scripts
 2. **Storage-key encoding equivalence**: `DataKey` representations match wire invariants.
 3. **Wasm size delta**: Release binaries (`refract-pool.wasm`, `refract-policy.wasm`, `refract-oracle.wasm`) remain within defined size budgets.
 4. **Resource footprint & snapshot tests**: Test suite (`cargo test --all`) and snapshot tests pass without regression.
+
+## Dependency Policy Checks
+Dependency policy is enforced by `cargo-deny` using the repository's `deny.toml` configuration. Run the same check locally with:
+```
+cargo deny check
+```
+This validates advisories, bans, licenses, and sources against `deny.toml`.

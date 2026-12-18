@@ -36,3 +36,7 @@ python3 scripts/ttl_keeper.py bump --dry-run [--config PATH]
 Run `cargo xtask ttl bump` to submit configured invocations. The Python keeper uses only the standard library; a compatible Stellar CLI and funded keeper identity are required for live bumps.
 
 The keeper only requests the configured `ttl_keys` (never a full ledger snapshot) and fetches the latest ledger once per run. With `bump --dry-run`, no commands are executed and each contract that needs a bump reports the keys it would extend under `would_extend`.
+
+## Snapshot reload behaviour
+
+When the keeper runs in a long-lived loop, it parses the ledger snapshot once at startup and keeps the parsed entries in memory, updating them incrementally as entries are extended between ticks instead of re-reading and re-parsing the whole file on every tick. To still pick up entries added to the snapshot between runs, the keeper checks the snapshot file's modification time (mtime) before each tick and reloads the file only when it has changed; an explicit reload flag forces a full re-read regardless of mtime. Existing CLI flags and the report output format are unchanged.
