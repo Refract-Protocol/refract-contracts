@@ -161,6 +161,30 @@ fn zero_content_hash_is_rejected_and_evidence_is_not_stored() {
 }
 
 #[test]
+fn empty_evidence_payload_is_rejected_and_not_stored() {
+    // A zero-length evidence payload (size == 0) must be rejected with a
+    // dedicated error and must not create or mutate the manifest.
+    let s = setup();
+    let reporter = Address::generate(&s.env);
+    let hash = report(&s.env);
+
+    let mut empty_entry = entry(&s.env);
+    empty_entry.size = 0;
+
+    assert!(
+        s.client
+            .try_append_evidence(&reporter, &hash, &empty_entry)
+            .is_err(),
+        "empty evidence payload must be rejected"
+    );
+
+    assert!(
+        s.client.get_manifest(&hash).is_none(),
+        "empty evidence payload must not be stored"
+    );
+}
+
+#[test]
 fn append_after_award_is_rejected() {
     let s = setup();
     let reporter = Address::generate(&s.env);
