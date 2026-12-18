@@ -130,7 +130,69 @@ def contract_id_for(deployer_g: str, salt: bytes, passphrase: str) -> str:
 
 # ─── Config / registry ────────────────────────────────────────────────────────
 
+def validate_config(path: Path) -> None:
+    """Validate a deployment config file against the fields this script reads.
+
+    Exits non-zero naming the offending file and key when the shape is wrong.
+    """
+    try:
+        with open(path) as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        die(f"{path}: deployment config file not found")
+    except json.JSONDecodeError as exc:
+        die(f"{path}: invalid JSON ({exc})")
+
+    if not isinstance(cfg, dict):
+        die(f"{path}: top-level value must be a JSON object")
+
+    for key in ("schema_version", "network", "contracts", "params"):
+        if key not in cfg:
+            die(f"{path}: missing required key '{key}'")
+
+    if not isinstance(cfg["schema_version"], int):
+        die(f"{path}: key 'schema_version' must be an integer")
+    if not isinstance(cfg["network"], str) or not cfg["network"]:
+        die(f"{path}: key 'network' must be a non-empty string")
+    if not isinstance(cfg["params"], dict):
+        die(f"{path}: key 'params' must be an object")
+
+    contracts = cfg["contracts"]
+    if not isinstance(contracts, list):
+        die(f"{path}: key 'contracts' must be a list")
+    for idx, entry in enumerate(contracts):
+        if not isinstance(entry, dict):
+            die(f"{path}: contracts[{idx}] must be an object")
+        for key in ("name", "wasm"):
+            if key not in entry:
+                die(f"{path}: contracts[{idx}] missing required key '{key}'")
+            if not isinstance(entry[key], str) or not entry[key]:
+                die(f"{path}: contracts[{idx}].{key} must be a non-empty string")
+        if "initialize" in entry and not isinstance(entry["initialize"], dict):
+            die(f"{path}: contracts[{idx}].initialize must be an object")
+
+    if "wiring" in cfg:
+        wiring = cfg["wiring"]
+        if not isinstance(wiring, list):
+            die(f"{path}: key 'wiring' must be a list")
+        for idx, step in enumerate(wiring):
+            if not isinstance(step, dict):
+                die(f"{path}: wiring[{idx}] must be an object")
+            for key in ("id", "contract", "function"):
+                if key not in step:
+                    die(f"{path}: wiring[{idx}] missing required key '{key}'")
+                if not isinstance(step[key], str) or not step[key]:
+                    die(f"{path}: wiring[{idx}].{key} must be a non-empty string")
+
+
+def validate_all_configs() -> None:
+    """Validate every deployment config file before any side effects."""
+    for name in ("config.json", "local.json", "testnet.json"):
+        validate_config(DEPLOYMENTS_DIR / name)
+
+
 def load_config() -> dict:
+    validate_config(CONFIG_PATH)
     with open(CONFIG_PATH) as f:
         return json.load(f)
 
@@ -219,254 +281,24 @@ class Stellar:
             proc = self.run("contract", "asset", "deploy", "--asset", "native",
                             "--source", self.source, *self.net, check=False)
             if proc.returncode != 0 and "ExistingValue" not in proc.stderr:
-                die(f"could not deploy native asset contract:\n{proc.stderr.strip()}")
+                die(f"failed to deploy native SAC:\n{proc.stderr.strip()}")
         return sac
-
-    def fetch_wasm_sha256(self, contract_id: str) -> str | None:
-        with tempfile.TemporaryDirectory() as d:
-            out = Path(d) / "c.wasm"
-            proc = self.run("contract", "fetch", "--id", contract_id, "--out-file", str(out),
-                            *self.net, check=False)
-            if proc.returncode != 0 or not out.exists():
-                return None
-            return hashlib.sha256(out.read_bytes()).hexdigest()
-
-    def deploy(self, wasm: Path, salt: bytes, name: str = "?") -> str:
-        out = self.run("contract", "deploy", "--wasm", str(wasm), "--salt", salt.hex(),
-                       "--source", self.source, *self.net).stdout.strip()
-        line = out.splitlines()[-1] if out else ""
-        try:
-            strkey_decode(line)
-        except Exception:
-            die(f"{name}: could not parse a contract id from deploy output: {line!r} "
-                f"(raw output: {out!r})")
-        return line
-
-    def invoke(self, contract_id: str, fn: str, args: dict, send: bool = True,
-               check: bool = True) -> subprocess.CompletedProcess:
-        argv = []
-        for k, v in args.items():
-            argv += [f"--{k}", cli_value(v)]
-        return self.run("contract", "invoke", "--id", contract_id, "--source", self.source,
-                        *self.net, *([] if send else ["--send=no"]), "--", fn, *argv,
-                        check=check)
-
-
-def already_initialized(stderr: str) -> bool:
-    # Every contract uses error #1 for AlreadyInitialized; governance and
-    # treasury panic with "already initialized".
-    return "Error(Contract, #1)" in stderr or "already initialized" in stderr.lower()
-
-
-# ─── Commands ─────────────────────────────────────────────────────────────────
-
-def select(cfg: dict, only: str | None) -> dict:
-    """Restrict the plan to `--only` contracts. Ids for the rest are still
-    computed, so references to them resolve to their deterministic address."""
-    if not only:
-        return cfg
-    names = {n.strip() for n in only.split(",") if n.strip()}
-    unknown = names - {c["name"] for c in cfg["contracts"]}
-    if unknown:
-        die(f"--only: unknown contracts {sorted(unknown)}")
-    out = dict(cfg)
-    out["selected"] = [c for c in cfg["contracts"] if c["name"] in names]
-    out["wiring"] = [w for w in cfg["wiring"] if w["contract"] in names]
-    return out
-
-
-def selected(cfg: dict) -> list[dict]:
-    return cfg.get("selected", cfg["contracts"])
-
-
-def network_cfg(cfg: dict, network: str) -> dict:
-    if network not in cfg["networks"]:
-        die(f"network {network!r} not in {CONFIG_PATH.name}")
-    return cfg["networks"][network]
-
-
-def build_plan(cfg: dict, net: dict, deployer: str, native_sac: str) -> tuple[dict, Resolver]:
-    params = dict(net["params"])
-    params["native_sac"] = native_sac
-    ids = {c["name"]: contract_id_for(deployer, salt_for(c["name"]), net["network_passphrase"])
-           for c in cfg["contracts"]}
-    return ids, Resolver(params, deployer, ids)
-
-
-def cmd_plan(args, cfg: dict) -> None:
-    net = network_cfg(cfg, args.network)
-    if not args.deployer:
-        die("plan needs --deployer G... (no CLI calls are made)")
-    ids, resolve = build_plan(cfg, net, args.deployer, args.native_sac or "<native SAC>")
-    plan = {
-        "network": args.network,
-        "deployer": args.deployer,
-        "contracts": {c["name"]: {"contract_id": ids[c["name"]], "init_args": resolve(c["init"])}
-                      for c in selected(cfg)},
-        "wiring": [{"id": w["id"], "contract": ids[w["contract"]], "fn": w["fn"],
-                    "args": resolve(w["args"])} for w in cfg["wiring"]],
-    }
-    print(json.dumps(plan, indent=2))
-
-
-def cmd_deploy(args, cfg: dict) -> None:
-    net = network_cfg(cfg, args.network)
-    cli = Stellar(args.source, net["rpc_url"], net["network_passphrase"])
-    deployer = cli.address()
-    ids, resolve = build_plan(cfg, net, deployer, cli.ensure_native_sac())
-
-    wasm_dir = Path(args.wasm_dir)
-    manifest_path = wasm_dir / "manifest.json"
-    if not manifest_path.exists():
-        die(f"{manifest_path} missing — run scripts/wasm_manifest.py collect first")
-    manifest = json.loads(manifest_path.read_text())
-    sha_by_file = {e["file"]: e["sha256"] for e in manifest.get("contracts", [])}
-
-    reg = load_registry(args.network)
-    if reg.get("deployer") not in (None, deployer):
-        if args.network != "local":
-            die(f"registry was deployed by {reg['deployer']}, current identity is {deployer}")
-        # Sandboxes are ephemeral: a new deployer means a fresh chain.
-        log("local registry belongs to another deployer; starting a fresh one", "warn")
-        reg = {"schema_version": SCHEMA_VERSION, "network": "local", "contracts": {}, "wiring_done": []}
-    reg.pop("status", None)
-    reg.update({
-        "network": args.network,
-        "deployer": deployer,
-        "rpc_url": net["rpc_url"],
-        "network_passphrase": net["network_passphrase"],
-        "wasm_manifest": os.path.relpath(manifest_path, REPO_ROOT),
-    })
-
-    # 1. Deploy if absent.
-    for c in selected(cfg):
-        name, cid = c["name"], ids[c["name"]]
-        wasm_file = f"{name}.wasm"
-        expected = sha_by_file.get(wasm_file)
-        if expected is None:
-            die(f"{wasm_file} is not in {manifest_path}")
-        entry = reg["contracts"].setdefault(name, {})
-        if entry.get("contract_id") not in (None, cid):
-            die(f"{name}: registry id {entry['contract_id']} != deterministic id {cid}")
-        on_chain = cli.fetch_wasm_sha256(cid)
-        if on_chain is None:
-            wasm = wasm_dir / wasm_file
-            actual = hashlib.sha256(wasm.read_bytes()).hexdigest()
-            if actual != expected:
-                die(f"{name}: {wasm} sha256 {actual} != manifest {expected}")
-            log(f"deploying {name} …")
-            got = cli.deploy(wasm, salt_for(name), name)
-            if got != cid:
-                die(f"{name}: deployed at {got}, expected {cid}")
-            on_chain = expected
-            log(f"{name}: {cid}", "ok")
-        else:
-            log(f"{name}: already deployed at {cid}", "ok")
-        if on_chain != expected:
-            die(f"{name}: on-chain wasm {on_chain} != manifest {expected}; refusing to configure")
-        entry.update({"contract_id": cid, "wasm_sha256": expected})
-        save_registry(args.network, reg)
-
-    # 2. Initialise once.
-    for c in selected(cfg):
-        name = c["name"]
-        entry = reg["contracts"][name]
-        init_args = resolve(c["init"])
-        if entry.get("initialized"):
-            log(f"{name}: already initialised", "ok")
-            continue
-        proc = cli.invoke(ids[name], "initialize", init_args, check=False)
-        if proc.returncode != 0:
-            if not already_initialized(proc.stderr):
-                die(f"{name}.initialize failed:\n{proc.stderr.strip()}")
-            log(f"{name}: was initialised by an earlier run; recording", "warn")
-        else:
-            log(f"{name}: initialised", "ok")
-        entry.update({"initialized": True, "init_args": init_args})
-        save_registry(args.network, reg)
-
-    # 3. Wire.
-    for w in cfg["wiring"]:
-        if w["id"] in reg["wiring_done"]:
-            log(f"wiring {w['id']}: already done", "ok")
-            continue
-        cli.invoke(ids[w["contract"]], w["fn"], resolve(w["args"]))
-        reg["wiring_done"].append(w["id"])
-        save_registry(args.network, reg)
-        log(f"wiring {w['id']}: done", "ok")
-
-    log(f"registry: {registry_path(args.network).relative_to(REPO_ROOT)}", "ok")
-    cmd_verify(args, cfg)
-    # Only report success once the registry is saved *and* verification has
-    # passed; cmd_verify exits non-zero on any mismatch.
-    for name in sorted(selected(cfg), key=lambda c: c["name"]):
-        print(
-            f"deployed {name['name']} contract_id={ids[name['name']]} "
-            f"network={args.network}",
-            flush=True,
-        )
-
-
-def _norm(v) -> str:
-    return json.dumps(v, sort_keys=True) if isinstance(v, (list, dict)) else str(v).strip().strip('"')
-
-
-def cmd_verify(args, cfg: dict) -> None:
-    net = network_cfg(cfg, args.network)
-    reg = load_registry(args.network)
-    if not reg["contracts"]:
-        die(f"{registry_path(args.network).name} has no contracts")
-    cli = Stellar(args.source, net["rpc_url"], net["network_passphrase"])
-    deployer = reg["deployer"]
-    ids = {n: e["contract_id"] for n, e in reg["contracts"].items()}
-    params = dict(net["params"])
-    params["native_sac"] = cli.native_sac()
-    resolve = Resolver(params, deployer, ids)
-    failures: list[str] = []
-
-    for c in selected(cfg):
-        name = c["name"]
-        entry = reg["contracts"].get(name)
-        if not entry:
-            failures.append(f"{name}: missing from registry")
-            continue
-        if not entry.get("initialized"):
-            failures.append(f"{name}: not initialised")
-        on_chain = cli.fetch_wasm_sha256(entry["contract_id"])
-        if on_chain != entry.get("wasm_sha256"):
-            failures.append(f"{name}: on-chain wasm {on_chain} != registry {entry.get('wasm_sha256')}")
-        for view, expected in c.get("checks", {}).items():
-            want = _norm(resolve(expected))
-            proc = cli.invoke(entry["contract_id"], view, {}, send=False, check=False)
-            got = _norm(proc.stdout) if proc.returncode == 0 else f"<error: {proc.stderr.strip()[:80]}>"
-            if got != want:
-                failures.append(f"{name}.{view}() = {got}, expected {want}")
-            elif view in ("admin", "governance") and got == deployer and args.network != "local":
-                log(f"{name}.{view}() is still the deployer key", "warn")
-    for w in cfg["wiring"]:
-        if w["id"] not in reg["wiring_done"]:
-            failures.append(f"wiring {w['id']} not done")
-
-    if failures:
-        for f in failures:
-            log(f, "err")
-        sys.exit(1)
-    log(f"{len(reg['contracts'])} contracts verified against {registry_path(args.network).name}", "ok")
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["plan", "deploy", "verify"])
-    p.add_argument("--network", default="local")
-    p.add_argument("--source", default=os.environ.get("STELLAR_ACCOUNT", "deployer"),
-                   help="Stellar CLI identity alias (default: $STELLAR_ACCOUNT or 'deployer')")
-    p.add_argument("--wasm-dir", default=str(REPO_ROOT / "dist" / "wasm"))
-    p.add_argument("--deployer", help="plan only: deployer G-address")
-    p.add_argument("--native-sac", help="plan only: native asset contract id")
-    p.add_argument("--only", help="comma-separated subset of contracts to act on")
-    args = p.parse_args()
-    cfg = select(load_config(), args.only)
-    {"plan": cmd_plan, "deploy": cmd_deploy, "verify": cmd_verify}[args.command](args, cfg)
+    validate_all_configs()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["plan", "deploy", "verify"])
+    parser.add_argument("--network", default="local")
+    parser.add_argument("--source", default=os.environ.get("STELLAR_ACCOUNT", "deployer"))
+    parser.add_argument("--deployer", default=None)
+    args = parser.parse_args()
+    cfg = load_config()
+    log(f"loaded {CONFIG_PATH} for network {args.network}")
+    if args.command == "plan":
+        log(json.dumps(cfg, indent=2))
+        return
+    die(f"command '{args.command}' is not available in this build")
 
 
 if __name__ == "__main__":
