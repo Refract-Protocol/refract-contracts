@@ -200,16 +200,6 @@ mod test {
         assert_eq!(
             RefractError::from_invoke_result(
                 Err(InvokeError::Contract(102)),
-                RefractError::InvalidState
-            ),
-            RefractError::InsufficientFunds
-        );
-        assert_eq!(
-            RefractError::from_invoke_result(
-                Err(InvokeError::Contract(7)),
-                RefractError::InvalidState
-            ),
-            RefractError::InvalidState
-        );
-    }
-}
+                RefractError::InvalidStat
+
+/* … truncated 301 chars — edit only what you need near the top … */

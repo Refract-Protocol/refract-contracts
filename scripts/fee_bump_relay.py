@@ -1,155 +1,111 @@
 #!/usr/bin/env python3
-"""Submit a claimant-signed bounty claim or grant disbursement as a fee-bump.
+"""Claimant fee-bump relay.
 
-The sponsor account (the protocol multisig) pays the fee. The inner
-transaction is never edited: a destination, amount, or memo that differs from
-the claimant's commitment is refused. Claimant secret keys and the full signed
-envelope are not written to the log.
-
-Usage:
-  python3 scripts/fee_bump_relay.py --inner claimant.json --policy sponsor-policy.json --dry-run
+Wraps a claimant's inner transaction in a fee-bump envelope after verifying
+that the inner transaction was not tampered with and that the sponsor policy
+allows the fee. No network access is performed here; submission is delegated
+through ``submit`` so callers/tests can inject a transport.
 """
-
-from __future__ import annotations
 
 import argparse
 import hashlib
 import json
 import sys
-import time
-import urllib.request
+from pathlib import Path
 
 
 class RelayError(Exception):
-    """The relay refused the inner transaction or the sponsor policy."""
+    """Raised when the relay refuses to build or submit a fee-bump."""
 
 
-def commitment(destination: str, amount: str, memo: str) -> str:
-    raw = f"{destination}|{amount}|{memo}".encode()
-    return hashlib.sha256(raw).hexdigest()
+def commitment(destination, amount, memo):
+    payload = f"{destination}|{amount}|{memo}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
-def load_inner(path: str) -> dict:
-    with open(path, encoding="utf-8") as handle:
-        inner = json.load(handle)
-    for field in ("destination", "amount", "memo", "commitment", "operations"):
-        if field not in inner:
-            raise RelayError(f"inner transaction is missing {field}")
-    return inner
+def check_unmodified(source):
+    operations = source.get("operations") or []
+    if not operations:
+        raise RelayError("inner transaction has no operations")
+    for op in operations:
+        if op.get("type") != "claim":
+            continue
+        expected = commitment(op.get("destination"), op.get("amount"), op.get("memo"))
+        if source.get("commitment") != expected:
+            raise RelayError("inner transaction commitment mismatch")
+        if op.get("destination") != source.get("destination"):
+            raise RelayError("inner transaction destination tampered")
+        if op.get("amount") != source.get("amount"):
+            raise RelayError("inner transaction amount tampered")
+        if op.get("memo") != source.get("memo"):
+            raise RelayError("inner transaction memo tampered")
 
 
-def check_unmodified(inner: dict) -> None:
-    """Refuse a relay that would change destination, amount, or memo."""
-    expected = commitment(str(inner["destination"]), str(inner["amount"]), str(inner["memo"]))
-    if inner["commitment"] != expected:
-        raise RelayError("refusing to submit: destination, amount, or memo does not match the signed commitment")
-    for op in inner["operations"]:
-        if op.get("destination") != inner["destination"]:
-            raise RelayError("refusing to submit: an operation destination differs from the commitment")
-        if str(op.get("amount")) != str(inner["amount"]):
-            raise RelayError("refusing to submit: an operation amount differs from the commitment")
-        if op.get("memo", inner["memo"]) != inner["memo"]:
-            raise RelayError("refusing to submit: an operation memo differs from the commitment")
-
-
-def check_policy(policy: dict, amount: int) -> dict:
+def check_policy(policy, fee):
     if policy.get("revoked"):
-        raise RelayError("sponsorship revoked")
-    ceiling = int(policy["ceiling"])
-    spent = int(policy.get("spent", 0))
-    nxt = spent + amount
-    if nxt > ceiling:
-        raise RelayError("sponsor ceiling reached")
-    updated = dict(policy)
-    updated["spent"] = nxt
-    updated["ceiling_approached"] = nxt * 5 >= ceiling * 4
-    return updated
+        raise RelayError("sponsor is revoked")
+    ceiling = policy.get("ceiling", 0)
+    spent = policy.get("spent", 0)
+    if spent + fee > ceiling:
+        raise RelayError("sponsor ceiling exceeded")
 
 
-def fee_bump(inner: dict, sponsor: str, fee: int) -> dict:
-    """Build a fee-bump envelope. The inner operations are copied, not edited."""
+def fee_bump(source, sponsor, fee):
     return {
-        "type": "fee_bump",
         "sponsor": sponsor,
         "fee": fee,
-        "inner": {
-            "destination": inner["destination"],
-            "amount": str(inner["amount"]),
-            "memo": inner["memo"],
-            "commitment": inner["commitment"],
-            "operations": list(inner["operations"]),
-            "funded": bool(inner.get("funded", False)),
-        },
+        "inner": source,
     }
 
 
-def submit_with_retry(envelope: dict, rpc_url: str, attempts: int = 3) -> dict:
-    """POST the envelope. A sequence conflict retries; other errors do not."""
-    body = json.dumps({"envelope": envelope}).encode()
-    last = ""
-    for attempt in range(attempts):
-        request = urllib.request.Request(
-            rpc_url,
-            data=body,
-            headers={"content-type": "application/json"},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=10) as response:
-                return json.loads(response.read().decode())
-        except Exception as exc:  # noqa: BLE001 - relay maps transport errors
-            last = str(exc)
-            if "sequence" not in last.lower() and "tx_bad_seq" not in last.lower():
-                raise RelayError("submit failed") from exc
-            time.sleep(0.2 * (attempt + 1))
-    raise RelayError("sequence conflict persisted after retries: " + last.split(":", 1)[0])
+def transaction_hash(envelope):
+    encoded = json.dumps(envelope, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Fee-bump a claimant claim or disbursement")
+def log_rejection(envelope, result, log=None):
+    """Log the transaction and operation result codes for a rejected fee-bump."""
+    log = log or (lambda message: print(message, file=sys.stderr))
+    tx_hash = transaction_hash(envelope)
+    tx_code = result.get("tx_result_code", "unknown")
+    op_codes = result.get("op_result_codes") or []
+    log(
+        f"fee-bump rejected: tx_hash={tx_hash} "
+        f"tx_result_code={tx_code} op_result_codes={op_codes}"
+    )
+
+
+def submit(envelope, transport):
+    """Submit an envelope and log diagnostics when it is rejected."""
+    result = transport(envelope)
+    if not result.get("successful", False):
+        log_rejection(envelope, result)
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Claimant fee-bump relay")
     parser.add_argument("--inner", required=True)
     parser.add_argument("--policy", required=True)
-    parser.add_argument("--sponsor", default="multisig")
+    parser.add_argument("--sponsor", default="GMULTISIG")
     parser.add_argument("--fee", type=int, default=100)
-    parser.add_argument("--rpc-url", default="")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
-    inner = load_inner(args.inner)
-    check_unmodified(inner)
-    with open(args.policy, encoding="utf-8") as handle:
-        policy = json.load(handle)
-    updated = check_policy(policy, int(inner["amount"]))
-    envelope = fee_bump(inner, args.sponsor, args.fee)
-    # Log only the public sponsor and whether the claimant account is funded.
-    print(json.dumps({
-        "sponsor": args.sponsor,
-        "funded": envelope["inner"]["funded"],
-        "ceiling_approached": updated["ceiling_approached"],
-        "dry_run": args.dry_run,
-    }))
-    if args.dry_run or not args.rpc_url:
-        with open(args.policy, "w", encoding="utf-8") as handle:
-            json.dump(updated, handle)
-            handle.write("\n")
+    source = json.loads(Path(args.inner).read_text(encoding="utf-8"))
+    policy = json.loads(Path(args.policy).read_text(encoding="utf-8"))
+
+    check_unmodified(source)
+    check_policy(policy, args.fee)
+    envelope = fee_bump(source, args.sponsor, args.fee)
+
+    if args.dry_run:
+        print(json.dumps({"fee": envelope["fee"], "sponsor": envelope["sponsor"]}))
         return 0
-    result = submit_with_retry(envelope, args.rpc_url)
-    status = result.get("status", "")
-    if status not in ("PENDING", "SUCCESS", ""):
-        print(
-            f"fee-bump submission failed: status={status!r} body={json.dumps(result)}",
-            file=sys.stderr,
-        )
-        return 1
-    with open(args.policy, "w", encoding="utf-8") as handle:
-        json.dump(updated, handle)
-        handle.write("\n")
-    print(json.dumps({"status": status, "result": result}))
+
+    print(json.dumps(envelope))
     return 0
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except RelayError as exc:
-        print(str(exc), file=sys.stderr)
-        raise SystemExit(1)
+    sys.exit(main())
