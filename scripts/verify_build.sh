@@ -25,16 +25,30 @@ NETWORK="${NETWORK:-testnet}"
 # The three release contracts. Override with CONTRACTS="pool policy".
 CONTRACTS=(${CONTRACTS:-pool policy oracle})
 
-# Preflight: fail early with an actionable message when the wasm target is
-# missing, instead of surfacing a cryptic cargo error mid-build.
-if ! command -v rustup >/dev/null 2>&1; then
-  echo "rustup not found; install the Rust toolchain first (see docs/reproducible-builds.md)" >&2
+# Preflight: fail early with an actionable message when a required tool or the
+# wasm target is missing, instead of surfacing a cryptic error mid-build.
+# See docs/reproducible-builds.md for the full toolchain setup.
+preflight_failed=0
+require_tool() {
+  local tool="$1" install="$2"
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "missing required tool: $tool — install with: $install (see docs/reproducible-builds.md)" >&2
+    preflight_failed=1
+  fi
+}
+require_tool rustup "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+require_tool cargo "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+require_tool rustc "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+require_tool git "install git from your package manager"
+require_tool sha256sum "install coreutils from your package manager"
+if [[ -n "${CONTRACT_IDS:-}" ]]; then
+  require_tool stellar "install the Stellar CLI (see docs/reproducible-builds.md)"
+fi
+if [[ "$preflight_failed" -ne 0 ]]; then
   exit 1
 fi
 if ! rustup target list --installed 2>/dev/null | grep -qx 'wasm32-unknown-unknown'; then
-  echo "missing Rust target: wasm32-unknown-unknown" >&2
-  echo "install it with: rustup target add wasm32-unknown-unknown" >&2
-  echo "see docs/reproducible-builds.md for the full reproducible-build setup" >&2
+  echo "missing Rust target: wasm32-unknown-unknown — install with: rustup target add wasm32-unknown-unknown (see docs/reproducible-builds.md)" >&2
   exit 1
 fi
 
