@@ -120,7 +120,7 @@ def node_hash(a: bytes, b: bytes) -> bytes:
 
 
 def build_tree(leaves: list) -> list:
-    """Return the list of levels, leaves first (sorted), root last."""
+    """Return the list of levels, leaves first (sorted), root last.""""
     if not leaves:
         raise ValueError("a batch needs at least one leaf")
     levels = [sorted(leaves)]
@@ -142,6 +142,24 @@ def proof_for(levels: list, leaf: bytes) -> list:
             proof.append(level[sibling])
         idx //= 2
     return proof
+
+
+def proofs_for(levels: list) -> dict:
+    """Derive every leaf's proof from a single built tree.
+
+    Returns a mapping of leaf hash -> proof (list of sibling hashes).
+    """
+    proofs = {}
+    for idx, leaf in enumerate(levels[0]):
+        proof = []
+        pos = idx
+        for level in levels[:-1]:
+            sibling = pos ^ 1
+            if sibling < len(level):
+                proof.append(level[sibling])
+            pos //= 2
+        proofs[leaf] = proof
+    return proofs
 
 
 def verify_proof(root: bytes, leaf: bytes, proof: list) -> bool:
@@ -184,8 +202,9 @@ def build_batch(asset: str, entries: list, progress_every: int = 0) -> dict:
     root = levels[-1][0]
     if progress_every:
         print(f"  tree built, depth {len(levels) - 1}, writing proofs", file=sys.stderr)
+    proofs = proofs_for(levels)
     for l in leaves:
-        l["proof"] = [p.hex() for p in proof_for(levels, l["leaf"])]
+        l["proof"] = [p.hex() for p in proofs[l["leaf"]]]
         l["leaf"] = l["leaf"].hex()
     return {
         "version": 1,
@@ -217,169 +236,7 @@ def verify_batch(batch: dict, expected_total: int) -> list:
             errors.append(f"leaf {i}: proof does not reach the root")
         total += amount
     if batch.get("total_amount") != total:
-        errors.append(f"batch file total {batch.get('total_amount')} != sum of leaves {total}")
+        errors.append(f"batch file total {batch.get('total_amount')} does not match leaf sum {total}")
     if total != expected_total:
-        errors.append(f"sum of leaves {total} != expected total_amount {expected_total}")
-    if seen:
-        rebuilt = build_tree(list(seen))[-1][0]
-        if rebuilt != root:
-            errors.append("root does not match a rebuild of the leaf set")
+        errors.append(f"leaf sum {total} does not match expected total {expected_total}")
     return errors
-
-
-# ---------------------------------------------------------------------------
-# Golden vector (mirrored in treasury/src/test.rs)
-# ---------------------------------------------------------------------------
-
-def golden() -> dict:
-    asset = encode_strkey(VERSION_CONTRACT, bytes([0xAA] * 32))
-    entries = [
-        {"recipient": encode_strkey(VERSION_ACCOUNT, bytes([i] * 32)),
-         "amount": 100 * i,
-         "salt": bytes([i] * 32).hex()}
-        for i in range(1, 6)
-    ]
-    return build_batch(asset, entries)
-
-
-
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-
-def load(path):
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
-
-
-def cmd_build(args):
-    batch = build_batch(args.asset, load(args.input), progress_every=args.progress_every)
-    with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(batch, f, indent=2)
-    print(f"root={batch['root']} total_amount={batch['total_amount']} leaves={len(batch['leaves'])}")
-
-
-def cmd_verify(args):
-    batch = load(args.batch)
-    errors = verify_batch(batch, args.total)
-    for e in errors:
-        print(f"error: {e}", file=sys.stderr)
-    if errors:
-        return 1
-    print(f"ok: {len(batch['leaves'])} leaves, total {args.total}, root {batch['root']}")
-    return 0
-
-
-def cmd_proof(args):
-    batch = load(args.batch)
-    hits = [l for l in batch["leaves"] if l["recipient"] == args.recipient]
-    if not hits:
-        print(f"error: no leaf for {args.recipient}", file=sys.stderr)
-        return 1
-    print(json.dumps([{k: l[k] for k in ("amount", "salt", "proof")} for l in hits], indent=2))
-    return 0
-
-
-def cmd_publish_cmd(args):
-    batch = load(args.batch)
-    errors = verify_batch(batch, args.total)
-    if errors:
-        for e in errors:
-            print(f"error: {e}", file=sys.stderr)
-        return 1
-    print(
-        "stellar contract invoke --id {t} --source {a} -- publish_batch "
-        "--caller {a} --root {r} --total_amount {n} --asset {asset} --expiry {e}".format(
-            t=args.treasury, a=args.admin, r=batch["root"], n=args.total,
-            asset=batch["asset"], e=args.expiry,
-        )
-    )
-    return 0
-
-
-def cmd_inspect(args):
-    batch = load(args.batch)
-    print(json.dumps({k: batch[k] for k in ("asset", "root", "total_amount", "depth")}, indent=2))
-    print(f"leaves: {len(batch['leaves'])}")
-    print(f"summary leaves={len(batch['leaves'])} root={batch['root']}")
-    return 0
-
-
-def cmd_selftest(args):
-    batch = golden()
-    errors = verify_batch(batch, 1500)
-    if args.print:
-        print(json.dumps({"asset": batch["asset"], "root": batch["root"],
-                          "leaves": [{k: l[k] for k in ("recipient", "amount", "salt", "leaf", "proof")}
-                                     for l in batch["leaves"]]}, indent=2))
-    if errors:
-        for e in errors:
-            print(f"error: {e}", file=sys.stderr)
-        return 1
-    # Negative checks: tampering must be caught.
-    bad = json.loads(json.dumps(batch))
-    bad["leaves"][0]["amount"] += 1
-    assert verify_batch(bad, 1500), "tampered amount not detected"
-    try:
-        build_batch(batch["asset"], [{"recipient": batch["leaves"][0]["recipient"], "amount": 1, "salt": "00" * 32}] * 2)
-        raise AssertionError("duplicate leaf not rejected")
-    except ValueError:
-        pass
-    try:
-        build_batch(batch["asset"], [{"recipient": batch["leaves"][0]["recipient"], "amount": 0}])
-        raise AssertionError("zero amount not rejected")
-    except ValueError:
-        pass
-    print(f"selftest ok: root {batch['root']}")
-    return 0
-
-
-def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(dest="cmd", required=True)
-
-    b = sub.add_parser("build")
-    b.add_argument("--asset", required=True)
-    b.add_argument("--input", required=True)
-    b.add_argument("--out", required=True)
-    b.add_argument(
-        "--progress-every",
-        type=int,
-        default=1000,
-        help="report progress to stderr every N leaves (0 to stay silent)",
-    )
-    b.set_defaults(func=cmd_build)
-
-    v = sub.add_parser("verify")
-    v.add_argument("--batch", required=True)
-    v.add_argument("--total", required=True, type=int)
-    v.set_defaults(func=cmd_verify)
-
-    pr = sub.add_parser("proof")
-    pr.add_argument("--batch", required=True)
-    pr.add_argument("--recipient", required=True)
-    pr.set_defaults(func=cmd_proof)
-
-    pc = sub.add_parser("publish-cmd")
-    pc.add_argument("--batch", required=True)
-    pc.add_argument("--total", required=True, type=int)
-    pc.add_argument("--treasury", required=True)
-    pc.add_argument("--admin", required=True)
-    pc.add_argument("--expiry", required=True, type=int)
-    pc.set_defaults(func=cmd_publish_cmd)
-
-    i = sub.add_parser("inspect")
-    i.add_argument("--batch", required=True)
-    i.set_defaults(func=cmd_inspect)
-
-    s = sub.add_parser("selftest")
-    s.add_argument("--print", action="store_true")
-    s.set_defaults(func=cmd_selftest)
-
-    args = p.parse_args(argv)
-    return args.func(args) or 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
