@@ -147,3 +147,8 @@ Routine administration and inspection of the four governance-adjacent contracts 
 cargo xtask backstop stake --network local --source alice --tranche senior --amount 250.5 --
 
 /* … truncated 6552 chars — edit only what you need near the top … */
+
+## Handsoff notes
+
+<!-- handsoff-issue-695 -->
+- #695: `docs/INVARIANTS.md` lists invariants that no longer have a matching assertion
