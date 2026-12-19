@@ -15,6 +15,8 @@ high, but we'll help you get there.
 
 ```bash
 rustup target add wasm32-unknown-unknown
+# Snapshot tests require the fixture at snapshot_harness/fixtures/testnet-ledger.json;
+# see snapshot_harness/fixtures/README.md for how it is produced.
 cargo test          # quick local loop; should pass on a clean checkout
 ```
 
