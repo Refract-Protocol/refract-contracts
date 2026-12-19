@@ -36,6 +36,8 @@ All amounts use **1e7 fixed-point** (the Stellar USDC convention). The contracts
 
 ## Build & test
 
+Before running the test suite on a clean checkout, set up the snapshot fixture at `snapshot_harness/fixtures/testnet-ledger.json` — see [`snapshot_harness/fixtures/README.md`](snapshot_harness/fixtures/README.md) for how it is produced. Without it, the snapshot tests fail.
+
 ```bash
 cargo test --all                                    # run the unit-test suite (matches CI)
 cargo fmt --all --check                             # formatting
@@ -142,87 +144,6 @@ Routine administration and inspection of the four governance-adjacent contracts 
 
 ```bash
 # Backstop: stake, unstake, and inspect pool/staker status
-cargo xtask backstop stake --network local --source alice --tranche senior --amount 250.5 --dry-run
-cargo xtask backstop unstake --network local --source alice --tranche senior --shares 100 --dry-run
-cargo xtask backstop status --network local --staker GBXEAS6ALJH4H45A4MNM5QQ2LCJUXAOXZVIIYTX7WH3LSHNKGUX3DTRT --dry-run
+cargo xtask backstop stake --network local --source alice --tranche senior --amount 250.5 --
 
-# Bounty: top up escrow, inspect a payout/disclosure claim, or check balances
-cargo xtask bounty fund --network local --source alice --amount 1000 --dry-run
-cargo xtask bounty check-claim --network local --payout-id 0 --dry-run
-cargo xtask bounty status --network local --dry-run
-
-# Grants: confirm a delivered milestone or inspect grant liabilities
-cargo xtask grants approve-milestone --network local --source timelock --grant-id 1 --milestone-index 0 --dry-run
-cargo xtask grants status --network local --grant-id 1 --dry-run
-
-# Treasury: deposit tokens, propose a withdrawal request, or inspect status
-cargo xtask treasury deposit --network local --source alice --amount 500 --dry-run
-cargo xtask treasury propose-withdrawal --network local --source alice \
-  --payee GBXEAS6ALJH4H45A4MNM5QQ2LCJUXAOXZVIIYTX7WH3LSHNKGUX3DTRT \
-  --amount 75.25 \
-  --purpose-hash aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
-  --dry-run
-cargo xtask treasury status --network local --request-id 0 --dry-run
-```
-
-## Authorization model
-
-- **RefractPool** — `provide_capital`, `withdraw_capital`, and `buy_policy` require the caller's auth. `set_oracle`, `set_policy_registry`, `set_pool_config`, `set_admin`, and `set_paused` are admin-only. `process_claim` is permissionless and calls the wired `RefractOracle` contract cross-contract to verify the trigger condition. The former `update_oracle` admin-push shortcut has been removed; trigger state now comes exclusively from the real oracle contract.
-  - **Emergency pause.** `set_paused(caller, true)` (admin-only) halts `provide_capital`, `withdraw_capital`, and `buy_policy`, which then return `PoolError::Paused`. `process_claim` and `expire_policy` stay callable while paused so triggered policies are still paid out and lapsed coverage is still freed. Pausing changes no other state (shares, config, LP lockup clocks), so `set_paused(caller, false)` resumes the pool as it was; both calls are idempotent and emit a `PAUSE_SET` event. Read the current state with `paused()`.
-- **RefractPool guardian (fast-path pause)** — the pool stores a `Guardian` address, distinct from the admin/timelock. The guardian's *only* power is to trigger the emergency pause instantly: `set_paused(true)` accepts either the admin/timelock **or** the guardian, with no timelock delay. Unpausing (`set_paused(false)`) is **admin/timelock-only** — a guardian can freeze the protocol fast but cannot unilaterally resume it, so a compromised guardian key is never worse than having none. The guardian role itself is settable/removable **only** through the full governance/timelock (admin) path; a guardian can never grant itself the role or extend its own term. Guardian powers do not extend to any other admin action (e.g. the oracle circuit-breaker clear stays admin/timelock-gated).
-- **RefractOracle** — only registered relayers (or the admin) may `submit`; readings older than 30 minutes are rejected. Consecutive submissions from the same (relayer, feed) pair within 60 seconds are rejected with `SubmittedTooSoon`. `set_feed_metadata` and `update_reputation` are admin-only.
-- **RefractPolicyRegistry** — only the registered pool contract or the admin may `register_policy` / `deactivate_policy`.
-- **RefractBackstop, RefractBounty, RefractGrants, RefractTreasury** — share one access model from `refract-interfaces` (`access` module + `impl_access_control!`): a single admin (meant to be the timelock) handed over with `propose_admin` / `accept_admin`, plus `Operator`, `Approver`, `Pauser` and `Upgrader` roles granted with `grant_role` / `revoke_role`. Each contract's crate docs list the role every entrypoint requires. Failures return the shared `RefractError` codes. Only the pool may call `RefractBackstop::draw_down`.
-
-## Oracle API
-
-### Feed metadata (`get_feed_metadata` / `set_feed_metadata`)
-
-Use `get_feed_metadata(feed_id)` as the canonical way to discover a feed's conventions — scale/decimals, the human-readable source name, and the expected submission cadence. This replaces relying on out-of-band documentation or code comments.
-
-Pair with `list_feeds` to enumerate which feeds currently have active readings.
-
-### Rate limiting
-
-`submit` enforces a 60-second minimum interval between consecutive submissions from the same (relayer, feed_id) pair. The first-ever submission from a relayer to a feed is always accepted. The admin submitting directly is subject to the same limit — no special exemption.
-
-### Relayer reputation & weighted aggregation
-
-Each relayer carries an on-chain reputation score (range `[1, 1_000]`, default `100`). The admin adjusts scores via `update_reputation(relayer, delta)`. `get_weighted_reading(feed_id)` returns a reputation-weighted aggregate reading. Scores are clamped to `[REPUTATION_FLOOR=1, REPUTATION_CEILING=1_000]` after every update — the floor prevents permanent exclusion without an explicit `remove_relayer`, and the ceiling bounds the maximum influence of any single long-lived relayer.
-
-## Status
-
-⚠️ **Pre-audit.** These contracts are testnet-only and have not had a professional security review. Do not deploy on mainnet. See [`SECURITY.md`](./SECURITY.md).
-
-## Snapshot fixture regeneration
-
-The file `snapshot_harness/fixtures/testnet-ledger.json` is a captured ledger snapshot used by the snapshot harness tests. Regenerate it with:
-
-```bash
-STELLAR_NETWORK=testnet python scripts/capture_ledger_snapshot.py \
-  > snapshot_harness/fixtures/testnet-ledger.json
-```
-
-`STELLAR_NETWORK` defaults to `testnet`. The output JSON contains a top-level object with `ledger_sequence`, `ledger_entries`, and `timestamp` keys. Verify the new file includes all three before committing.
-
-## Contributing
-
-We welcome contributors — see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and our [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md).
-
-## License
-
-[MIT](./LICENSE)
-
-## Handsoff notes
-
-<!-- handsoff-issue-118 -->
-- #118: [High] Build a generic governance-executed calldata forwarder with an allowlist of callable contracts
-
-<!-- handsoff-issue-273 -->
-- #273: Implement a Guardian-Based Admin Key Recovery Path for the Four Contracts
-
-<!-- handsoff-issue-194 -->
-- #194: Compensation Request: 9 Upstream Merged PRs for Wave 9 (@OrderStream)
-
-<!-- handsoff-issue-514 -->
-- #514: Oracle price feed treats a stale timestamp as fresh
+/* … truncated 6552 chars — edit only what you need near the top … */
