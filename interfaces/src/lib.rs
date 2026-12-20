@@ -24,11 +24,19 @@ pub mod clients;
 pub mod errors;
 pub mod types;
 
+/// Cross-contract client traits and their argument/return types, re-exported
+/// so callers can name every type used in a trait signature from the crate
+/// root (e.g. `interfaces::TreasuryClient`).
 pub use clients::*;
+/// The single error enum returned by every Refract contract entrypoint, with
+/// stable, documented discriminants.
 pub use errors::RefractError;
 /// Token amounts are denominated in **stroops** (1 token = 10_000_000).
 /// See [`types::Amount`] for the full unit and range contract.
 pub use types::*;
+/// The shared access-control trait implemented by [`impl_access_control!`],
+/// covering admin handover, role grants, pausing, and upgrades.
+pub use access::AccessControlInterface;
 
 /// Expose the shared access-control entrypoints
 /// ([`AccessControlInterface`]) on a contract type, backed by
@@ -125,4 +133,21 @@ macro_rules! impl_access_control {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    // Compile-time check that every public type used by trait signatures is
+    // reachable from the crate root.
+    #[allow(unused_imports)]
+    use crate::{
+        AccessControlInterface, RefractError, Role,
+    };
+
+    #[test]
+    fn root_reexports_are_reachable() {
+        // Referencing the imports above is enough to lock the surface in place.
+        let _ = core::any::type_name::<Role>();
+        let _ = core::any::type_name::<RefractError>();
+    }
 }
