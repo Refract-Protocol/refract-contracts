@@ -174,136 +174,138 @@ pub trait GrantsInterface {
     ) -> Result<(), RefractError>;
     /// Pay the recipient everything confirmed so far.
     fn claim(env: Env, recipient: Address, grant_id: GrantId) -> Result<Amount, RefractError>;
-    /// A grant's record.
+    /// Grant details.
     fn get_grant(env: Env, grant_id: GrantId) -> Option<Grant>;
 }
 
-/// `RefractTreasury`: protocol fee custody and spend authorisation.
+/// `RefractTreasury`: protocol fee collection and disbursement.
 #[contractclient(name = "TreasuryClient")]
 pub trait TreasuryInterface {
     /// One-time setup. `admin` should be the timelock.
     fn initialize(env: Env, admin: Address, token: Address) -> Result<(), RefractError>;
-    /// Book `amount` of fee income received from `from`.
-    fn receive_fees(env: Env, from: Address, amount: Amount) -> Result<(), RefractError>;
-    /// Pay `amount` to `to` against an approved `operation_id`. Operator role.
-    fn spend(
+    /// Record `amount` of fee income received from `from`.
+    fn receive_fee(env: Env, from: Address, amount: Amount) -> Result<(), RefractError>;
+    /// Pay `amount` to `recipient`. Operator role.
+    fn disburse(
         env: Env,
         caller: Address,
-        to: Address,
+        recipient: Address,
         amount: Amount,
-        operation_id: OperationId,
     ) -> Result<(), RefractError>;
     /// Funds held by the treasury.
     fn balance(env: Env) -> Result<Amount, RefractError>;
 }
 
+// ── Voting power ─────────────────────────────────────────────────────────────
+
+/// `RefractVeToken`: vote-escrowed token balances.
+#[contractclient(name = "VeTokenClient")]
+pub trait VotingPowerInterface {
+    /// Voting power of `account` at the current ledger.
+    fn voting_power(env: Env, account: Address) -> Amount;
+    /// Total voting power across all accounts.
+    fn total_voting_power(env: Env) -> Amount;
+}
+
 // ── Client-only mirrors ──────────────────────────────────────────────────────
 
-/// `RefractPool`: the underwriting pool. Client-only mirror; see the module
-/// docs for how its errors decode.
+/// `RefractPool`: policy sales, claims and capital accounting.
 #[contractclient(name = "PoolClient")]
 pub trait PoolInterface {
-    /// One-time setup. `admin` should be the timelock.
-    fn initialize(
+    /// Buy a policy. Returns the new policy id.
+    fn buy_policy(
         env: Env,
-        admin: Address,
-        token: Address,
-        oracle: Address,
-        backstop: Address,
-    ) -> Result<(), RefractError>;
-    /// Register a policy. Policy manager role.
-    fn register_policy(
-        env: Env,
-        caller: Address,
-        registration: PolicyRegistration,
+        buyer: Address,
+        coverage: Amount,
+        premium: Amount,
+        duration: u64,
     ) -> Result<PolicyId, RefractError>;
-    /// Pay a claim against `policy_id`. Claim approver role.
-    fn pay_claim(
+    /// File a claim against `policy_id`.
+    fn file_claim(
+        env: Env,
+        claimant: Address,
+        policy_id: PolicyId,
+        amount: Amount,
+    ) -> Result<ClaimId, RefractError>;
+    /// Settle `claim_id`, drawing on the backstop if needed.
+    fn settle_claim(env: Env, caller: Address, claim_id: ClaimId) -> Result<Amount, RefractError>;
+    /// Policy details.
+    fn get_policy(env: Env, policy_id: PolicyId) -> Option<PolicyRegistration>;
+    /// Capital available to cover claims.
+    fn available_capital(env: Env) -> Amount;
+}
+
+/// `RefractOracle`: price feeds used for coverage and premium sizing.
+#[contractclient(name = "OracleClient")]
+pub trait OracleInterface {
+    /// Latest price for `asset`, scaled by the oracle's decimals.
+    fn price(env: Env, asset: Address) -> Result<Amount, RefractError>;
+    /// Whether `asset` has a fresh price.
+    fn is_fresh(env: Env, asset: Address) -> bool;
+}
+
+/// `RefractPolicyRegistry`: canonical list of insurable policies.
+#[contractclient(name = "PolicyRegistryClient")]
+pub trait PolicyRegistryInterface {
+    /// Register a policy. Operator role.
+    fn register(
         env: Env,
         caller: Address,
         policy_id: PolicyId,
-        amount: Amount,
+        registration: PolicyRegistration,
     ) -> Result<(), RefractError>;
-    /// Funds held by the pool.
-    fn balance(env: Env) -> Result<Amount, RefractError>;
+    /// Look up a registration.
+    fn get(env: Env, policy_id: PolicyId) -> Option<PolicyRegistration>;
 }
 
-/// `RefractOracle`: price feeds. Client-only mirror.
-#[contractclient(name = "OracleClient")]
-pub trait OracleInterface {
-    /// Latest price for `asset`, in the oracle's base units.
-    fn price(env: Env, asset: Address) -> Result<Amount, RefractError>;
-}
-
-/// `RefractPolicyRegistry`: policy metadata. Client-only mirror.
-#[contractclient(name = "PolicyRegistryClient")]
-pub trait PolicyRegistryInterface {
-    /// Metadata for `policy_id`, if registered.
-    fn get_policy(env: Env, policy_id: PolicyId) -> Option<PolicyRegistration>;
-}
-
-/// `RefractTimelock`: delayed admin execution. Client-only mirror.
+/// `RefractTimelock`: delayed execution of privileged operations.
 #[contractclient(name = "TimelockClient")]
 pub trait TimelockInterface {
-    /// Queue a call. Admin only.
+    /// Queue an operation. Returns its id.
     fn schedule(
         env: Env,
         caller: Address,
         target: Address,
-        function: Symbol,
-        args: Vec<Val>,
+        data: Val,
         eta: u64,
-    ) -> Result<BytesN<32>, RefractError>;
-    /// Execute a queued call once its ETA has passed.
-    fn execute(env: Env, caller: Address, operation_id: BytesN<32>) -> Result<(), RefractError>;
+    ) -> Result<OperationId, RefractError>;
+    /// Execute a queued operation once its eta has passed.
+    fn execute(env: Env, caller: Address, operation_id: OperationId) -> Result<Val, RefractError>;
+    /// Cancel a queued operation. Admin only.
+    fn cancel(env: Env, caller: Address, operation_id: OperationId) -> Result<(), RefractError>;
 }
 
-/// `RefractGovernor`: proposal voting. Client-only mirror.
+/// `RefractGovernor`: proposal lifecycle and voting.
 #[contractclient(name = "GovernorClient")]
 pub trait GovernorInterface {
+    /// Create a proposal. Returns its id.
+    fn propose(
+        env: Env,
+        proposer: Address,
+        description: Symbol,
+        actions: Vec<Val>,
+    ) -> Result<ProposalId, RefractError>;
     /// Cast a vote on `proposal_id`.
-    fn cast_vote(
+    fn vote(
         env: Env,
         voter: Address,
         proposal_id: ProposalId,
         support: bool,
     ) -> Result<(), RefractError>;
+    /// Execute a succeeded proposal.
+    fn execute(env: Env, caller: Address, proposal_id: ProposalId) -> Result<Val, RefractError>;
 }
 
-/// `RefractVeToken`: locked-balance voting power. Implemented by the ve-token
-/// contract via `#[contractimpl] impl VotingPowerInterface for Contract`.
-#[contractclient(name = "VeTokenClient")]
-pub trait VotingPowerInterface {
-    /// Voting power of `account` at the current ledger.
-    fn voting_power(env: Env, account: Address) -> Result<Amount, RefractError>;
-}
+// ── Optional callback ────────────────────────────────────────────────────────
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use soroban_sdk::{contract, contractimpl, testutils::Address as _, Env};
-
-    /// Minimal mock of the balance-reading entrypoint. It follows the
-    /// documented contract: an unknown account reads as `Ok(0)` rather than
-    /// erroring or panicking.
-    #[contract]
-    pub struct MockBalance;
-
-    #[contractimpl]
-    impl MockBalance {
-        pub fn balance(env: Env, account: Address) -> Result<Amount, RefractError> {
-            let key = (Symbol::new(&env, "bal"), account);
-            Ok(env.storage().persistent().get(&key).unwrap_or(0))
-        }
-    }
-
-    #[test]
-    fn unknown_account_balance_is_zero() {
-        let env = Env::default();
-        let contract_id = env.register(MockBalance, ());
-        let client = MockBalanceClient::new(&env, &contract_id);
-
-        let unknown = Address::generate(&env);
-        assert_eq!(client.balance(&unknown), 0);
-    }
+/// Optional hook invoked by contracts that support post-action notifications.
+///
+/// Implementors are not required to override [`ClientCallback::on_event`]:
+/// the default implementation is a no-op, so contracts that do not care about
+/// callbacks can simply omit it. Existing implementors that do override it
+/// keep working unchanged.
+pub trait ClientCallback {
+    /// Called after a state-changing entrypoint completes. Overriding this
+    /// method is optional; the default does nothing.
+    fn on_event(_env: &Env, _topic: Symbol, _payload: Val) {}
 }
