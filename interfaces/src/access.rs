@@ -118,22 +118,23 @@ pub fn pending_admin(env: &Env) -> Option<Address> {
 
 /// Whether `account` holds `role`. The admin holds [`Role::Admin`] and no
 /// explicit grants; use [`require_role`] for checks, which also lets the
-/// admin through. Unknown roles are never held by anyone.
-pub fn has_role(env: &Env, role: Role, account: &Address) -> bool {
+/// admin through. Unknown roles are rejected with
+/// [`RefractError::InvalidArgument`] rather than silently returning `false`.
+pub fn has_role(env: &Env, role: Role, account: &Address) -> Result<bool, RefractError> {
     extend_instance_ttl(env);
     if !is_known_role(&role) {
-        return false;
+        return Err(RefractError::InvalidArgument);
     }
     if role == Role::Admin {
-        return admin(env).map(|a| a == *account).unwrap_or(false);
+        return Ok(admin(env).map(|a| a == *account).unwrap_or(false));
     }
     let key = AccessKey::Role(role, account.clone());
     let storage = env.storage().persistent();
     if storage.has(&key) {
         storage.extend_ttl(&key, ROLE_TTL_THRESHOLD, ROLE_TTL_EXTEND_TO);
-        true
+        Ok(true)
     } else {
-        false
+        Ok(false)
     }
 }
 
@@ -155,7 +156,7 @@ pub fn require_role(env: &Env, role: Role, caller: &Address) -> Result<(), Refra
     if !is_known_role(&role) {
         return Err(RefractError::InvalidArgument);
     }
-    if admin(env)? == *caller || has_role(env, role, caller) {
+    if admin(env)? == *caller || has_role(env, role, caller)? {
         return Ok(());
     }
     Err(RefractError::Unauthorized)
@@ -213,23 +214,6 @@ fn check_role_change(env: &Env, role: Role, account: &Address) -> Result<(), Ref
     if !is_known_role(&role) || role == Role::Admin || *account == env.current_contract_address() {
         return Err(RefractError::InvalidArgument);
     }
-    if is_paused(env) && role != Role::Pauser {
-        return Err(RefractError::Paused);
-    }
-    Ok(())
-}
+    if is_paused(env) 
 
-/// Step one of the admin handover: record `new_admin` as pending. Admin
-/// only. Proposing again replaces the pending address. The contract itself
-/// and the current admin are rejected.
-pub fn propose_admin(env: &Env, caller: &Address, new_admin: &Address) -> Result<(), RefractError> {
-    require_admin(env, caller)?;
-    if *new_admin == env.current_contract_address() || new_admin == caller {
-        return Err(RefractError::InvalidArgument);
-    }
-    env.storage()
-        .instance()
-        .set(&AccessKey::PendingAdmin, new_admin);
-    env.eve
-
-/* … truncated 2241 chars — edit only what you need near the top … */
+/* … truncated 717 chars — edit only what you need near the top … */
