@@ -9,8 +9,9 @@ not fee-bumped.
 
 The sponsor is the protocol multisig (`multisig/`). No single hot key is the
 sponsor. Adding, rotating, or revoking the sponsor goes through the multisig
-propose / approve / execute flow, which calls `set_sponsor` or
-`revoke_sponsorship` on the bounty escrow and the grants contract.
+propose / approve / execute flow. The relay reads the active sponsor from
+`sponsor-policy.json`; there are no on-chain `set_sponsor` or
+`revoke_sponsorship` entrypoints.
 
 ## What is sponsored
 
@@ -23,16 +24,15 @@ propose / approve / execute flow, which calls `set_sponsor` or
 
 ## Spend accounting
 
-Each contract keeps a per-epoch counter of sponsored payouts and a ceiling set
-by governance. When spend reaches 80% of the ceiling the bounty contract emits
-`SPEND` / `CEILING`. A payout that would pass the ceiling fails with
-`SponsorCeilingReached` (bounty) or `SponsorCeilingReached` (grants) and moves
-no funds. The relay reads the same ceiling from `sponsor-policy.json` and
-refuses to submit once the local counter would pass it.
+Spend accounting is enforced off-chain by the relay. `check_policy` in
+`scripts/fee_bump_relay.py` tracks a local `spent` counter against the
+`ceiling` in `sponsor-policy.json` and refuses to submit once the counter would
+pass the ceiling. The contracts do not keep a per-epoch counter and do not emit
+`SPEND` / `CEILING` events.
 
 ## When the sponsor runs out
 
-"Sponsor runs dry" can mean three different things. The behaviour of each, as
+"Sponsor runs dry" can mean two different things. The behaviour of each, as
 the code stands today:
 
 1. Sponsor ceiling reached (relay). `check_policy` in
@@ -51,16 +51,11 @@ the code stands today:
    `pay_fail` event. The host contract keeps its own state update, and the
    record can be re-attempted with `retry` (or reclaimed with `reclaim`). The
    claimant sees a failed payout record, not a transaction error.
-3. Escrow top-up from a sponsor budget. `ProgramEscrow::auto_refill` in
-   `bounty/src/escrow_refill.rs` returns `EscrowError::InsufficientSponsorFunds`
-   and leaves the escrow unchanged when the budget cannot cover the refill.
 
 Known limitations:
 
 - `treasury/src/payments.rs` has no sponsor-balance check; the on-chain
   behaviour above lives in `common/src/payout.rs`.
-- `bounty/src/escrow_refill.rs` is not declared as a module anywhere in the
-  workspace, so it is not compiled or reachable from a contract today.
 - The on-chain errors `SponsorCeilingReached` and `SponsorshipRevoked`, and the
   `set_sponsor` / `revoke_sponsorship` entrypoints, and the `SPEND` / `CEILING`
   events named elsewhere in this document do not exist in the contract code
@@ -69,9 +64,11 @@ Known limitations:
 
 ## Revocation
 
-The sponsor calls `revoke_sponsorship`. That sets a flag. It does not move
-tokens and does not change awards or grants already credited. A claim or
-disburse still in flight then fails with `SponsorshipRevoked`.
+Revocation is handled off-chain. Governance updates `sponsor-policy.json` to
+mark the policy revoked, and `check_policy` in `scripts/fee_bump_relay.py`
+raises `RelayError("sponsorship revoked")` before building or submitting the
+envelope. Revocation does not move tokens and does not change awards or grants
+already credited.
 
 ## Authorization
 
