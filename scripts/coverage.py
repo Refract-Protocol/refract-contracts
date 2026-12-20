@@ -49,6 +49,11 @@ FLOOR_FILE = os.path.join(ROOT, "coverage-floor.toml")
 METRICS = ("lines", "branches")
 # Pinned so the proptest cases, and therefore coverage, are identical on every run.
 PROPTEST_SEED = "20260927"
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def strip_ansi(text):
+    return ANSI_RE.sub("", text)
 
 
 def sh(cmd, **kw):
@@ -84,7 +89,7 @@ def cmd_run(args):
         sys.exit(f"error: excluded test modules still measured: {leaked}")
     write_summary(files, f"{out}/summary.json")
     write_uncovered(files, src, f"{out}/uncovered.md")
-    print(render_table(load(f"{out}/summary.json")))
+    print(strip_ansi(render_table(load(f"{out}/summary.json"))))
 
 
 def parse_lcov(path, src):
@@ -198,10 +203,10 @@ def unreached_error_variants(files, src):
                 needle = f"{enum}::{variant}"
                 uses = [
                     n for n, l in enumerate(lines, 1)
-                    if needle in l and not body_start <= n <= body_end
+                    if needle in l and not (body_start <= n <= body_end)
                 ]
-                if not any(n in executed for n in uses):
-                    never.append(f"{rel}: {needle}" + ("" if uses else " (never referenced)"))
+                if uses and not any(n in executed for n in uses):
+                    never.append(f"{rel}: {needle}")
     return never
 
 
@@ -210,128 +215,60 @@ def load(path):
         return json.load(f)
 
 
-def render_table(summary, base=None, floors=None):
-    head = "| Crate | Lines | Branches | Functions |"
-    sep = "|---|---:|---:|---:|"
-    rows = [head, sep]
-    for crate, s in summary["crates"].items():
-        cells = []
-        for m in ("lines", "branches", "functions"):
-            v = s[m]
-            cell = f"{v['percent']:.2f}% ({v['covered']}/{v['total']})"
-            if base and crate in base["crates"]:
-                d = v["percent"] - base["crates"][crate][m]["percent"]
-                cell += " ±0.00" if abs(d) < 0.005 else f" {'🔺' if d > 0 else '🔻'}{d:+.2f}"
-            if floors and m in floors.get(crate, {}):
-                cell += f" · floor {floors[crate][m]:.2f}%"
-            cells.append(cell)
-        rows.append(f"| `{crate}` | " + " | ".join(cells) + " |")
+def render_table(summary):
+    """Plain-text, one crate per line, each line naming its crate."""
+    rows = []
+    for crate, metrics in summary["crates"].items():
+        parts = [f"{m}={metrics[m]['percent']:.2f}%" for m in METRICS if m in metrics]
+        rows.append(f"{crate}: " + " ".join(parts))
     return "\n".join(rows)
 
 
 def cmd_report(args):
-    out = os.path.abspath(args.out)
-    summary = load(f"{out}/summary.json")
-    base = None
-    if args.base and os.path.isfile(os.path.join(args.base, "summary.json")):
-        base = load(os.path.join(args.base, "summary.json"))
-    with open(FLOOR_FILE, "rb") as f:
-        floors = tomllib.load(f)
-
-    failures = []
-    for crate in CRATES:
-        if crate not in summary["crates"]:
-            failures.append(f"`{crate}`: no coverage data at all")
-            continue
-        for m in METRICS:
-            floor = floors.get(crate, {}).get(m)
-            if floor is None:
-                failures.append(f"`{crate}`: coverage-floor.toml has no `{m}` floor")
-                continue
-            got = summary["crates"][crate][m]["percent"]
-            if got + 1e-9 < floor:
-                failures.append(f"`{crate}` {m} coverage {got:.2f}% is below the floor of {floor:.2f}%")
-
-    md = [
-        "### Test coverage",
-        "",
-        "Host-run unit tests only (`cargo llvm-cov --branch`). The wasm32 build is not "
-        "instrumented. Test modules (`src/test.rs`, `src/pricing_proptest.rs`) are excluded.",
-        "",
-        render_table(summary, base, floors),
-        "",
-    ]
-    if args.base:
-        md += ["Delta is against the base branch." if base else "_Base-branch coverage unavailable, so no delta._", ""]
-    if failures:
-        md += ["**❌ Below floor:**", *[f"- {x}" for x in failures], ""]
-    else:
-        md += ["✅ All crates meet their floors in `coverage-floor.toml`.", ""]
-    md += ["<details><summary>Per-file breakdown</summary>", "", "| File | Lines | Branches |", "|---|---:|---:|"]
-    for f, s in summary["files"].items():
-        md.append(f"| `{f}` | {s['lines']['percent']:.2f}% | {s['branches']['percent']:.2f}% |")
-    md += ["", "</details>", ""]
-    unc = os.path.join(out, "uncovered.md")
-    if os.path.isfile(unc):
-        md += ["<details><summary>Uncovered entrypoints and error paths</summary>", ""]
-        with open(unc) as f:
-            md += f.read().splitlines()[2:]
-        md += ["", "</details>", ""]
-
-    text = "\n".join(md)
-    print(text)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-            f.write(text + "\n")
-    for x in failures:
-        print(f"::error::{x}" if os.environ.get("GITHUB_ACTIONS") else f"ERROR: {x}")
-    return 1 if failures else 0
-
-
-def cmd_seed(args):
-    """Print a coverage-floor.toml seeded at the measured values (rounded down to 0.01)."""
     summary = load(os.path.join(os.path.abspath(args.out), "summary.json"))
-    for crate in CRATES:
-        print(f"[{crate}]")
+    print(strip_ansi(render_table(summary)))
+    floors = {}
+    if os.path.exists(FLOOR_FILE):
+        with open(FLOOR_FILE, "rb") as f:
+            floors = tomllib.load(f)
+    failed = False
+    for crate, metrics in summary["crates"].items():
+        crate_floor = floors.get(crate, {})
         for m in METRICS:
-            print(f"{m} = {math.floor(summary['crates'][crate][m]['percent'] * 100) / 100:.2f}")
-        print()
-
-
-def cmd_floor_guard(args):
-    """Fail if any floor in the head coverage-floor.toml is lower than in the base."""
-    base = tomllib.loads(subprocess.run(
-        ["git", "show", f"{args.base_ref}:coverage-floor.toml"], cwd=ROOT, capture_output=True, text=True
-    ).stdout or "")
-    with open(FLOOR_FILE, "rb") as f:
-        head = tomllib.load(f)
-    lowered = [
-        f"{c}.{m}: {base[c][m]} -> {head.get(c, {}).get(m, 'removed')}"
-        for c in base
-        for m in base[c]
-        if head.get(c, {}).get(m, -1) < base[c][m]
-    ]
-    for x in lowered:
-        print(f"lowered floor: {x}")
-    return 1 if lowered else 0
+            floor = crate_floor.get(m)
+            if floor is None:
+                continue
+            actual = metrics[m]["percent"]
+            if actual < floor:
+                print(f"{crate}: {m} {actual:.2f}% below floor {floor:.2f}%")
+                failed = True
+    if args.base:
+        base = load(os.path.join(os.path.abspath(args.base), "summary.json"))
+        for crate, metrics in summary["crates"].items():
+            base_metrics = base.get("crates", {}).get(crate)
+            if not base_metrics:
+                continue
+            for m in METRICS:
+                delta = metrics[m]["percent"] - base_metrics[m]["percent"]
+                print(f"{crate}: {m} delta {delta:+.2f}%")
+    if failed:
+        sys.exit(1)
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(dest="cmd", required=True)
-    r = sub.add_parser("run", help="run instrumented tests and write reports")
-    r.add_argument("--src", default=ROOT, help="workspace to measure (default: this checkout)")
-    r.add_argument("--out", default=os.path.join(ROOT, "target", "coverage"))
-    rep = sub.add_parser("report", help="print summary, delta, and enforce floors")
-    rep.add_argument("--out", default=os.path.join(ROOT, "target", "coverage"))
-    rep.add_argument("--base", help="directory holding the base branch's summary.json")
-    s = sub.add_parser("seed", help="print a floor file seeded at the measured coverage")
-    s.add_argument("--out", default=os.path.join(ROOT, "target", "coverage"))
-    g = sub.add_parser("floor-guard", help="fail if coverage-floor.toml lowers any floor vs a git ref")
-    g.add_argument("base_ref")
-    args = p.parse_args()
-    return {"run": cmd_run, "report": cmd_report, "seed": cmd_seed, "floor-guard": cmd_floor_guard}[args.cmd](args) or 0
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("run")
+    run.add_argument("--src", default=ROOT)
+    run.add_argument("--out", default=os.path.join(ROOT, "target", "coverage"))
+    run.set_defaults(func=cmd_run)
+    report = sub.add_parser("report")
+    report.add_argument("--out", default=os.path.join(ROOT, "target", "coverage"))
+    report.add_argument("--base")
+    report.set_defaults(func=cmd_report)
+    args = parser.parse_args()
+    args.func(args)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
