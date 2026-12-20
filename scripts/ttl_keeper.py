@@ -161,6 +161,66 @@ def invoke_bump(keeper, contract, extend_to):
     return parse_bump_response(proc)
 
 
+def load_config(config_path):
+    """Read and parse the TOML config once at startup."""
+    with config_path.open("rb") as config_file:
+        return tomllib.load(config_file)
+
+
+def run_tick(config, action, dry_run):
+    keeper = config["keeper"]
+    threshold = int(keeper["threshold"])
+    extend_to = int(keeper["extend_to"])
+    rpc_url = keeper["rpc_url"]
+    report = []
+    failed = False
+    first_tick = True
+    for contract in config.get("contracts", []):
+        try:
+            result = query_contract_ttl(rpc_url, contract)
+            first_tick = False
+            needs_bump = (
+                result["configured"]
+                and result["remaining_ttl"] < threshold
+            )
+            result["needs_bump"] = needs_bump
+            result["action"] = "noop"
+            if needs_bump and action == "bump":
+                if dry_run:
+                    result["would_extend"] = keys_below_threshold(
+                        contract, result, threshold
+                    )
+                    result["action"] = "dry_run_bump"
+                    result["status"] = "dry_run"
+                    log_bump_result(contract["name"], "-", "dry_run")
+                else:
+                    tx_hash, success, reason = invoke_bump(
+                        keeper, contract, extend_to
+                    )
+                    result["status"] = "success" if success else "failure"
+                    result["tx_hash"] = tx_hash
+                    result["action"] = "bumped" if success else "failed"
+                    log_bump_result(
+                        contract["name"],
+                        tx_hash,
+                        result["status"],
+                        reason,
+                    )
+                    if not success:
+                        failed = True
+            report.append(result)
+        except RPCUnreachableError as error:
+            if first_tick:
+                print(str(error), file=sys.stderr)
+                return 1
+            tick = len(report) + 1
+            print(
+                f"tick {tick}: RPC unreachable ({rpc_url}): {error}"
+            )
+            failed = True
+    return report, failed
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description="Refract contract TTL keeper")
     parser.add_argument("action", choices=("status", "bump"))
@@ -168,85 +228,9 @@ def main(argv):
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
-    try:
-        with args.config.open("rb") as config_file:
-            config = tomllib.load(config_file)
-        keeper = config["keeper"]
-        threshold = int(keeper["threshold"])
-        extend_to = int(keeper["extend_to"])
-        rpc_url = keeper["rpc_url"]
-        report = []
-        failed = False
-        first_tick = True
-        for contract in config.get("contracts", []):
-            try:
-                result = query_contract_ttl(rpc_url, contract)
-                first_tick = False
-                needs_bump = (
-                    result["configured"]
-                    and result["remaining_ttl"] < threshold
-                )
-                result["needs_bump"] = needs_bump
-                result["action"] = "noop"
-                if needs_bump and args.action == "bump":
-                    if args.dry_run:
-                        result["would_extend"] = keys_below_threshold(
-                            contract, result, threshold
-                        )
-                        result["action"] = "dry_run_bump"
-                        result["status"] = "dry_run"
-                        log_bump_result(contract["name"], "-", "dry_run")
-                    else:
-                        tx_hash, success, reason = invoke_bump(
-                            keeper, contract, extend_to
-                        )
-                        result["status"] = "success" if success else "failure"
-                        result["tx_hash"] = tx_hash
-                        result["action"] = "bumped" if success else "failed"
-                        log_bump_result(
-                            contract["name"],
-                            tx_hash,
-                            result["status"],
-                            reason,
-                        )
-                        if not success:
-                            failed = True
-                report.append(result)
-            except RPCUnreachableError as error:
-                if first_tick:
-                    print(str(error), file=sys.stderr)
-                    return 1
-                tick = len(report) + 1
-                print(
-                    f"tick {tick}: RPC unreachable ({rpc_url}): {error}",
-                    file=sys.stderr,
-                )
-                failed = True
-                print(
-                    f"ttl_keeper: {contract.get('name', 'unknown')}: RPC endpoint "
-                    f"{keeper['rpc_url']} failed: {error}",
-                    file=sys.stderr,
-                )
-                report.append({"contract": contract.get("name", "unknown"), "error": str(error)})
-            except Exception as error:
-                first_tick = False
-                failed = True
-                if args.action == "bump":
-                    log_bump_result(
-                        contract.get("name", "unknown"), "-", "failure", str(error)
-                    )
-                report.append({"contract": contract.get("name", "unknown"), "error": str(error)})
-        print(
-            json.dumps(
-                {"action": args.action, "threshold": threshold, "results": report},
-                sort_keys=True,
-            )
-        )
-        return 1 if failed else 0
-    except Exception as error:
-        print(json.dumps({"error": str(error)}), file=sys.stderr)
-        return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    config = load_config(args.config)
+    report, failed = run_tick(config, args.action, args.dry_run)
+    if isinstance(report, int):
+        return report
+    print(json.dumps(report, indent=2))
+    return 1 if failed else 0
