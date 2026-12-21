@@ -14,3 +14,6 @@ deployments.local.json
 .idea/
 .vscode/*
 !.vscode/extensions.json
+
+# Test snapshots
+**/test_snapshots/
