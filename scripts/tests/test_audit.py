@@ -4,6 +4,7 @@
 import contextlib
 import io
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -60,6 +61,53 @@ class AuditSummaryTest(unittest.TestCase):
         rc, stdout = self.run_main(report(vulnerable=True))
         self.assertEqual(rc, 1)
         self.assertNotIn("AUDIT OK", stdout)
+
+
+class AuditTimingSummaryTest(unittest.TestCase):
+    """#745: each check's wall-clock duration is reported, slowest first."""
+
+    CHECKS = ("load_policy", "validate_deny_policy", "classify", "cargo_audit")
+
+    def run_main(self, data):
+        out = io.StringIO()
+        with mock.patch.object(audit, "load_policy", return_value=({}, [])), mock.patch.object(
+            audit, "validate_deny_policy", return_value=[]
+        ), mock.patch.object(audit, "classify", return_value=lambda _n, _v: "runtime"), mock.patch.object(
+            audit, "cargo_audit", return_value=data
+        ), mock.patch.object(audit, "write_summary"), contextlib.redirect_stdout(out):
+            rc = audit.main()
+        return rc, out.getvalue()
+
+    def test_timing_summary_has_one_line_per_check(self):
+        rc, stdout = self.run_main(report())
+        self.assertEqual(rc, 0)
+        self.assertIn("### Check timings", stdout)
+        for name in self.CHECKS:
+            self.assertRegex(stdout, rf"{name}: \d+\.\d{{3}}s")
+
+    def test_timing_summary_is_sorted_slowest_first(self):
+        # Make validate_deny_policy visibly slower than the rest by sleeping
+        # inside it, so the sort order is unambiguous without mocking the
+        # clock itself (which perf_counter-based code shouldn't need to).
+        def slow_validate_deny_policy():
+            time.sleep(0.05)
+            return []
+
+        out = io.StringIO()
+        with mock.patch.object(audit, "load_policy", return_value=({}, [])), mock.patch.object(
+            audit, "validate_deny_policy", side_effect=slow_validate_deny_policy
+        ), mock.patch.object(audit, "classify", return_value=lambda _n, _v: "runtime"), mock.patch.object(
+            audit, "cargo_audit", return_value=report()
+        ), mock.patch.object(audit, "write_summary"), contextlib.redirect_stdout(out):
+            rc = audit.main()
+        self.assertEqual(rc, 0)
+        stdout = out.getvalue()
+        summary = stdout[stdout.index("### Check timings"):]
+        self.assertLess(
+            summary.index("validate_deny_policy"),
+            summary.index("load_policy"),
+            "the slower check must be listed before the faster ones",
+        )
 
 
 if __name__ == "__main__":

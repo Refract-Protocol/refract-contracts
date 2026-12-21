@@ -171,6 +171,20 @@ def main(argv):
     try:
         with args.config.open("rb") as config_file:
             config = tomllib.load(config_file)
+    except FileNotFoundError:
+        print(f"ttl_keeper: config file not found: {args.config}", file=sys.stderr)
+        return 1
+    except PermissionError as error:
+        print(f"ttl_keeper: config file is not readable: {args.config} ({error})", file=sys.stderr)
+        return 1
+    except tomllib.TOMLDecodeError as error:
+        print(f"ttl_keeper: config file is not valid TOML: {args.config} ({error})", file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(f"ttl_keeper: could not read config file: {args.config} ({error})", file=sys.stderr)
+        return 1
+
+    try:
         keeper = config["keeper"]
         threshold = int(keeper["threshold"])
         extend_to = int(keeper["extend_to"])

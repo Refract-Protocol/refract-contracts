@@ -40,6 +40,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -60,6 +61,27 @@ class ToolingError(Exception):
 def gh(level, msg):
     """Print a GitHub Actions annotation (shown as plain text elsewhere)."""
     print(f"::{level}::{msg}" if os.environ.get("GITHUB_ACTIONS") else f"{level.upper()}: {msg}")
+
+
+def timed(name, timings, fn, *args, **kwargs):
+    """Run `fn`, record its wall-clock duration in `timings` under `name`, and
+    return its result (or re-raise, still recording how long it ran for)."""
+    start = time.perf_counter()
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        timings.append((name, time.perf_counter() - start))
+
+
+def print_timing_summary(timings):
+    """Print one line per check, slowest first. Purely additive: callers must
+    not rely on this for findings, only for attributing wall-clock time."""
+    if not timings:
+        return
+    print()
+    print("### Check timings")
+    for name, duration in sorted(timings, key=lambda t: t[1], reverse=True):
+        print(f"{name}: {duration:.3f}s")
 
 
 def run(cmd):
@@ -206,18 +228,24 @@ def findings(report, scope):
 
 def main():
     today = datetime.datetime.now(datetime.timezone.utc).date()
+    timings = []
+
+    def finish(code):
+        print_timing_summary(timings)
+        return code
+
     try:
-        active, policy_errors = load_policy(today)
+        active, policy_errors = timed("load_policy", timings, load_policy, today)
     except (OSError, tomllib.TOMLDecodeError) as e:
         gh("error", f"cannot read audit.toml: {e}")
-        return 1
-    policy_errors.extend(validate_deny_policy())
+        return finish(1)
+    policy_errors.extend(timed("validate_deny_policy", timings, validate_deny_policy))
     try:
-        scope = classify()
-        report = cargo_audit()
+        scope = timed("classify", timings, classify)
+        report = timed("cargo_audit", timings, cargo_audit)
     except ToolingError as e:
         gh("error", f"tooling failure, advisory status unknown: {e}")
-        return 2
+        return finish(2)
 
     rows = findings(report, scope)
     matched = set()
@@ -245,7 +273,7 @@ def main():
 
     write_summary(report, rows, policy_errors, sorted(set(active) - matched), today)
     if fail:
-        return 1
+        return finish(1)
     db = report.get("database") or {}
     lock = report.get("lockfile") or {}
     count = lock.get("dependency-count", "?")
@@ -255,7 +283,7 @@ def main():
         f"AUDIT OK: checked {count} packages using advisory database "
         f"{source} (updated {updated})"
     )
-    return 0
+    return finish(0)
 
 
 def write_summary(report, rows, policy_errors, stale, today):

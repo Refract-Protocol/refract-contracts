@@ -354,8 +354,15 @@ def cmd_deploy(args, cfg: dict) -> None:
             actual = hashlib.sha256(wasm.read_bytes()).hexdigest()
             if actual != expected:
                 die(f"{name}: {wasm} sha256 {actual} != manifest {expected}")
-            log(f"deploying {name} …")
-            got = cli.deploy(wasm, salt_for(name), name)
+            log(f"submitting deploy: network={args.network} contract={name} address={cid}")
+            try:
+                got = cli.deploy(wasm, salt_for(name), name)
+            except SystemExit:
+                log(
+                    f"deploy failed: network={args.network} contract={name} address={cid}",
+                    "err",
+                )
+                raise
             if got != cid:
                 die(f"{name}: deployed at {got}, expected {cid}")
             on_chain = expected

@@ -26,6 +26,17 @@ ALLOWLIST = {
     ("policy/src/lib.rs", "DataKey::PoolContract"): "Guaranteed initialized by initialize()",
 }
 
+def scan_file_or_report_error(file_path):
+    """Scan `file_path`; on a read/parse failure, print the path and the
+    underlying error to stderr and return None instead of raising, so the
+    caller can keep scanning the remaining files."""
+    try:
+        return scan_file(file_path)
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"{file_path}: failed to parse: {e}", file=sys.stderr)
+        return None
+
+
 def scan_file(file_path):
     violations = []
     with open(file_path, "r", encoding="utf-8") as f:
@@ -100,6 +111,7 @@ def main() -> int:
     # 2. Scan core contracts
     crates = ["pool", "policy", "oracle", "backstop", "bounty", "treasury"]
     total_violations = 0
+    parse_failures = 0
 
     for crate in crates:
         src_dir = os.path.join(crate, "src")
@@ -107,7 +119,10 @@ def main() -> int:
             for file in files:
                 if file.endswith(".rs") and "test" not in file:
                     path = os.path.join(root, file)
-                    violations = scan_file(path)
+                    violations = scan_file_or_report_error(path)
+                    if violations is None:
+                        parse_failures += 1
+                        continue
                     if violations:
                         print(f"\nViolations in {path}:")
                         for v in violations:
@@ -117,8 +132,11 @@ def main() -> int:
                         print(f"  [OK] {path}: clean (0 footguns)")
 
     print(f"\nStatic analysis complete. Total unresolved violations: {total_violations}")
-    if total_violations > 0:
-        print("CI Gate Failed: Please replace panics with typed errors or update allowlist.")
+    if parse_failures:
+        print(f"{parse_failures} file(s) failed to parse; see stderr for paths.", file=sys.stderr)
+    if total_violations > 0 or parse_failures > 0:
+        if total_violations > 0:
+            print("CI Gate Failed: Please replace panics with typed errors or update allowlist.")
         return 1
     print("CI Gate Passed: All contract logic satisfies Soroban safety invariants.")
     return 0

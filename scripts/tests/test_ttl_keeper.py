@@ -118,5 +118,69 @@ class TtlKeeperReportingTest(unittest.TestCase):
         self.assertEqual(json.loads(out)["results"][0]["action"], "dry_run_bump")
 
 
+class TtlKeeperConfigErrorTest(unittest.TestCase):
+    """#742: a snapshot/config the keeper can't read must exit non-zero and
+    name the path on stderr, distinctly per failure mode."""
+
+    def test_missing_config_file_exits_nonzero_and_names_path(self):
+        missing = os.path.join(tempfile.gettempdir(), "does-not-exist-ttl-keeper.toml")
+        self.assertFalse(os.path.exists(missing))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = tk.main(["status", "--config", missing])
+        self.assertEqual(rc, 1)
+        self.assertIn(missing, err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+
+    def test_malformed_config_exits_nonzero_and_names_path(self):
+        config_file = tempfile.NamedTemporaryFile(mode="w", suffix=".toml", delete=False)
+        config_file.write("placeholder")
+        config_file.close()
+        self.addCleanup(os.unlink, config_file.name)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(
+            tk.tomllib, "load", side_effect=tk.tomllib.TOMLDecodeError("bad toml")
+        ), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = tk.main(["status", "--config", config_file.name])
+        self.assertEqual(rc, 1)
+        self.assertIn(config_file.name, err.getvalue())
+        self.assertIn("not valid TOML", err.getvalue())
+
+    @unittest.skipIf(
+        hasattr(os, "getuid") and os.getuid() == 0,
+        "root bypasses permission bits, so this can't exercise PermissionError",
+    )
+    def test_unreadable_config_exits_nonzero_and_names_path(self):
+        config_file = tempfile.NamedTemporaryFile(mode="w", suffix=".toml", delete=False)
+        config_file.write("[keeper]\n")
+        config_file.close()
+        self.addCleanup(os.unlink, config_file.name)
+        os.chmod(config_file.name, 0o000)
+        self.addCleanup(os.chmod, config_file.name, 0o644)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = tk.main(["status", "--config", config_file.name])
+        self.assertEqual(rc, 1)
+        self.assertIn(config_file.name, err.getvalue())
+
+    def test_successful_config_load_is_unaffected(self):
+        """A readable, valid config must still reach the normal tick logic
+        (exercised via the existing CONFIG fixture), not the new error path."""
+        config_file = tempfile.NamedTemporaryFile(mode="w", suffix=".toml", delete=False)
+        config_file.write("placeholder")
+        config_file.close()
+        self.addCleanup(os.unlink, config_file.name)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(tk.tomllib, "load", return_value=CONFIG), mock.patch.object(
+            tk, "query_contract_ttl", return_value={
+                "contract": "pool", "configured": True, "ledger": 1,
+                "remaining_ttl": 999, "entries": [999],
+            }
+        ), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = tk.main(["status", "--config", config_file.name])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out.getvalue())["results"][0]["action"], "noop")
+
+
 if __name__ == "__main__":
     unittest.main()
