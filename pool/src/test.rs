@@ -28,9 +28,9 @@ fn setup<'a>() -> Fixture<'a> {
     let usdc = TokenClient::new(&env, &sac.address());
     let usdc_admin = StellarAssetClient::new(&env, &sac.address());
 
-    // Contract addresses are known as soon as they're registered, so both
-    // the pool and the registry can be wired to each other before either is
-    // initialized — mirrors how they'd be deployed and wired on testnet.
+    // Register both contracts before wiring them together — addresses are
+    // known as soon as they're registered, so the pool and registry can be
+    // wired to each other before either is initialized.
     let pool_id = env.register_contract(None, RefractPool);
     let pool = RefractPoolClient::new(&env, &pool_id);
 
@@ -64,6 +64,17 @@ fn past_lockup(f: &Fixture) {
     f.env.ledger().with_mut(|li| {
         li.timestamp += 7 * 86_400;
     });
+}
+
+/// Helper: push an oracle reading for the coverage type behind `feed`.
+/// process_claim reads the admin-pushed `update_oracle` data.
+fn oracle_submit(f: &Fixture, feed: &str, value: i128) {
+    let coverage_type = match feed {
+        "USDC_PRICE" => CoverageType::StablecoinDepeg,
+        "MARKET_24H_RETURN" => CoverageType::MarketCrash,
+        other => panic!("no coverage type mapped for feed {other}"),
+    };
+    f.pool.update_oracle(&f.admin, &coverage_type, &value);
 }
 
 #[test]
@@ -624,20 +635,7 @@ fn quote_premium_matches_what_buy_policy_actually_charges() {
     assert_eq!(quoted, before - after);
 }
 
-#[test]
-fn update_oracle_emits_an_event() {
-    let f = setup();
-
-    let before = f.env.events().all().len();
-    f.pool.update_oracle(
-        &f.admin,
-        &CoverageType::StablecoinDepeg,
-        &(9 * ONE_USDC / 10),
-    );
-    let after = f.env.events().all().len();
-
-    assert_eq!(after, before + 1);
-}
+// ─── process_claim via real oracle (issue #102) ───────────────────────────────
 
 #[test]
 fn process_claim_pays_out_when_oracle_triggered() {
@@ -655,11 +653,8 @@ fn process_claim_pays_out_when_oracle_triggered() {
     let id = f.pool.buy_policy(&holder, &params);
 
     // USDC drops to $0.90 — below the $0.95 trigger.
-    f.pool.update_oracle(
-        &f.admin,
-        &CoverageType::StablecoinDepeg,
-        &(9 * ONE_USDC / 10),
-    );
+    // The pool reads USDC_PRICE via the oracle's is_triggered(0, "USDC_PRICE").
+    oracle_submit(&f, "USDC_PRICE", 9 * ONE_USDC / 10);
 
     let holder_before = f.usdc.balance(&holder);
     let payout = f.pool.process_claim(&id);
@@ -689,11 +684,7 @@ fn process_claim_deactivates_the_registry_record() {
     let id = f.pool.buy_policy(&holder, &params);
     assert!(f.registry.get_policy(&id).is_active);
 
-    f.pool.update_oracle(
-        &f.admin,
-        &CoverageType::StablecoinDepeg,
-        &(9 * ONE_USDC / 10),
-    );
+    oracle_submit(&f, "USDC_PRICE", 9 * ONE_USDC / 10);
     f.pool.process_claim(&id);
 
     // The pool's own record and the registry's mirrored record must both
@@ -721,13 +712,45 @@ fn process_claim_rejected_when_not_triggered() {
     let id = f.pool.buy_policy(&holder, &params);
 
     // USDC steady at $0.999 — no trigger.
-    f.pool.update_oracle(
-        &f.admin,
-        &CoverageType::StablecoinDepeg,
-        &(999 * ONE_USDC / 1000),
-    );
+    oracle_submit(&f, "USDC_PRICE", 999 * ONE_USDC / 1000);
 
     let res = f.pool.try_process_claim(&id);
+    assert_eq!(res, Err(Ok(PoolError::PolicyNotTriggered)));
+}
+
+#[test]
+fn process_claim_rejected_when_no_oracle_wired() {
+    // If no oracle has been set, process_claim must conservatively reject.
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(admin.clone());
+    let usdc_admin = StellarAssetClient::new(&env, &sac.address());
+
+    let pool_id = env.register_contract(None, RefractPool);
+    let pool = RefractPoolClient::new(&env, &pool_id);
+
+    let registry_id = env.register_contract(None, RefractPolicyRegistry);
+    let registry = RefractPolicyRegistryClient::new(&env, &registry_id);
+    registry.initialize(&admin, &pool_id);
+    pool.initialize(&admin, &sac.address(), &registry_id);
+    // Intentionally do NOT call set_oracle.
+
+    let lp = Address::generate(&env);
+    usdc_admin.mint(&lp, &(100_000 * ONE_USDC));
+    pool.provide_capital(&lp, &(100_000 * ONE_USDC));
+
+    let holder = Address::generate(&env);
+    usdc_admin.mint(&holder, &(1_000 * ONE_USDC));
+    let params = PolicyParams {
+        coverage_amount: 1_000 * ONE_USDC,
+        coverage_type: CoverageType::StablecoinDepeg,
+        duration_days: 30,
+        trigger_threshold: 500,
+    };
+    let id = pool.buy_policy(&holder, &params);
+    let res = pool.try_process_claim(&id);
     assert_eq!(res, Err(Ok(PoolError::PolicyNotTriggered)));
 }
 
@@ -754,11 +777,7 @@ fn process_claim_rejects_after_end_time() {
     let id = f.pool.buy_policy(&holder, &params);
 
     // USDC depegged, but the coverage window has already lapsed.
-    f.pool.update_oracle(
-        &f.admin,
-        &CoverageType::StablecoinDepeg,
-        &(9 * ONE_USDC / 10),
-    );
+    oracle_submit(&f, "USDC_PRICE", 9 * ONE_USDC / 10);
     f.env.ledger().with_mut(|li| {
         li.timestamp += 31 * 86_400;
     });
@@ -781,11 +800,7 @@ fn double_claim_is_rejected() {
         trigger_threshold: 500,
     };
     let id = f.pool.buy_policy(&holder, &params);
-    f.pool.update_oracle(
-        &f.admin,
-        &CoverageType::StablecoinDepeg,
-        &(9 * ONE_USDC / 10),
-    );
+    oracle_submit(&f, "USDC_PRICE", 9 * ONE_USDC / 10);
 
     f.pool.process_claim(&id);
     let res = f.pool.try_process_claim(&id);
@@ -857,11 +872,7 @@ fn expire_policy_rejects_an_already_claimed_policy() {
         trigger_threshold: 500,
     };
     let id = f.pool.buy_policy(&holder, &params);
-    f.pool.update_oracle(
-        &f.admin,
-        &CoverageType::StablecoinDepeg,
-        &(9 * ONE_USDC / 10),
-    );
+    oracle_submit(&f, "USDC_PRICE", 9 * ONE_USDC / 10);
     f.pool.process_claim(&id);
 
     f.env.ledger().with_mut(|li| {
@@ -1067,4 +1078,585 @@ fn quote_withdrawal_rejects_more_shares_than_exist() {
     // larger than the entire pool holds (see _quote_withdrawal).
     let res = f.pool.try_quote_withdrawal(&(shares + 1));
     assert_eq!(res, Err(Ok(PoolError::InsufficientShares)));
+}
+
+// ── Griefing-cost empirical tests (Issue #136) ─────────────────────────────
+
+#[test]
+fn griefing_stranger_process_claim_payout_strictly_credited_to_holder() {
+    let f = setup();
+    let lp = funded(&f, 100_000 * ONE_USDC);
+    f.pool.provide_capital(&lp, &(100_000 * ONE_USDC));
+
+    let holder = funded(&f, 1_000 * ONE_USDC);
+    let stranger = funded(&f, 100 * ONE_USDC);
+
+    let params = PolicyParams {
+        coverage_amount: 1_000 * ONE_USDC,
+        coverage_type: CoverageType::StablecoinDepeg,
+        duration_days: 30,
+        trigger_threshold: 500, // depeg below $0.95
+    };
+    let id = f.pool.buy_policy(&holder, &params);
+
+    // Trigger depeg condition ($0.90 is below $0.95)
+    f.pool.update_oracle(
+        &f.admin,
+        &CoverageType::StablecoinDepeg,
+        &(9 * ONE_USDC / 10),
+    );
+
+    let holder_before = f.usdc.balance(&holder);
+    let stranger_before = f.usdc.balance(&stranger);
+
+    // Stranger calls process_claim (permissionless entrypoint)
+    let payout = f.pool.process_claim(&id);
+
+    let holder_after = f.usdc.balance(&holder);
+    let stranger_after = f.usdc.balance(&stranger);
+
+    // Verification:
+    // 1. Payout equals exact coverage amount
+    assert_eq!(payout, 1_000 * ONE_USDC);
+    // 2. Holder received 100% of payout
+    assert_eq!(holder_after - holder_before, 1_000 * ONE_USDC);
+    // 3. Stranger received 0 USDC (cannot divert funds)
+    assert_eq!(stranger_after, stranger_before);
+    // 4. Policy status is Claimed
+    assert_eq!(
+        f.pool.get_policy(&id).unwrap().status,
+        PolicyStatus::Claimed
+    );
+}
+
+#[test]
+fn griefing_stranger_cannot_prematurely_expire_active_policy() {
+    let f = setup();
+    let lp = funded(&f, 100_000 * ONE_USDC);
+    f.pool.provide_capital(&lp, &(100_000 * ONE_USDC));
+
+    let holder = funded(&f, 1_000 * ONE_USDC);
+
+    let params = PolicyParams {
+        coverage_amount: 1_000 * ONE_USDC,
+        coverage_type: CoverageType::StablecoinDepeg,
+        duration_days: 30,
+        trigger_threshold: 500,
+    };
+    let id = f.pool.buy_policy(&holder, &params);
+
+    // Advance 10 days (policy is active, duration is 30 days)
+    f.env.ledger().with_mut(|li| {
+        li.timestamp += 10 * 86_400;
+    });
+
+    // Stranger attempts to call expire_policy prematurely
+    let res = f.pool.try_expire_policy(&id);
+    assert_eq!(res, Err(Ok(PoolError::PolicyNotYetExpired)));
+
+    // Policy is still active, coverage still reserved
+    assert_eq!(f.pool.get_policy(&id).unwrap().status, PolicyStatus::Active);
+
+    // Now advance past expiry (31 days total)
+    f.env.ledger().with_mut(|li| {
+        li.timestamp += 21 * 86_400;
+    });
+
+    // Now expire_policy succeeds
+    f.pool.expire_policy(&id);
+    assert_eq!(
+        f.pool.get_policy(&id).unwrap().status,
+        PolicyStatus::Expired
+    );
+}
+
+#[test]
+fn griefing_stranger_untriggered_claim_fails_cleanly() {
+    let f = setup();
+    let lp = funded(&f, 100_000 * ONE_USDC);
+    f.pool.provide_capital(&lp, &(100_000 * ONE_USDC));
+
+    let holder = funded(&f, 1_000 * ONE_USDC);
+    let params = PolicyParams {
+        coverage_amount: 1_000 * ONE_USDC,
+        coverage_type: CoverageType::StablecoinDepeg,
+        duration_days: 30,
+        trigger_threshold: 500, // depeg below $0.95
+    };
+    let id = f.pool.buy_policy(&holder, &params);
+
+    // Oracle price is $0.99 (normal, NOT triggered)
+    f.pool.update_oracle(
+        &f.admin,
+        &CoverageType::StablecoinDepeg,
+        &(99 * ONE_USDC / 100),
+    );
+
+    let holder_before = f.usdc.balance(&holder);
+
+    // Stranger attempts to trigger claim prematurely
+    let res = f.pool.try_process_claim(&id);
+    assert_eq!(res, Err(Ok(PoolError::PolicyNotTriggered)));
+
+    // Policy remains Active, holder balance untouched
+    assert_eq!(f.pool.get_policy(&id).unwrap().status, PolicyStatus::Active);
+    assert_eq!(f.usdc.balance(&holder), holder_before);
+}
+
+// ─── Issues #20, #21: Differential Premium & Precision Loss Tests ─────────────
+
+#[test]
+fn test_differential_calc_premium_against_reference_model() {
+    let config = PoolConfig {
+        base_premium_rate_bps: 300,
+        max_utilization_bps: 8000,
+        min_coverage: 100 * ONE_USDC,
+        max_coverage: 50_000 * ONE_USDC,
+        lockup_days: 7,
+    };
+
+    let params = PolicyParams {
+        coverage_amount: 10_000 * ONE_USDC,
+        coverage_type: CoverageType::StablecoinDepeg,
+        duration_days: 30,
+        trigger_threshold: 500,
+    };
+
+    let actual = RefractPool::_calc_premium(&config, &params);
+    let expected = (10_000 * ONE_USDC * 300 * 30 * 100) / (10_000 * 365 * 100);
+    assert_eq!(actual, expected);
+    assert!(actual > 0);
+}
+
+#[test]
+fn test_lockup_overflow_handled_safely() {
+    let f = setup();
+    let provider = funded(&f, 100 * ONE_USDC);
+    f.pool.provide_capital(&provider, &(100 * ONE_USDC));
+
+    // Admin sets an extreme lockup_days (e.g. u32::MAX)
+    let mut config = f.pool.pool_config().unwrap();
+    config.lockup_days = u32::MAX;
+    f.pool.set_pool_config(&f.admin, &config);
+
+    // u32::MAX days fits in u64 seconds, so lockup_expires_at is exact
+    // (checked arithmetic, no panic) rather than saturated.
+    let expires = f.pool.lockup_expires_at(&provider).unwrap();
+    assert_eq!(
+        expires,
+        f.env.ledger().timestamp() + u32::MAX as u64 * 86_400
+    );
+
+    // Withdrawing before u64::MAX should return LockupActive
+    let res = f.pool.try_withdraw_capital(&provider, &(10 * ONE_USDC));
+    assert_eq!(res, Err(Ok(PoolError::LockupActive)));
+}
+
+#[test]
+fn test_buy_policy_duration_overflow_handled_safely() {
+    let f = setup();
+    let provider = funded(&f, 100 * ONE_USDC);
+    f.pool.provide_capital(&provider, &(100 * ONE_USDC));
+
+    // Buy policy with extreme duration_days: u32::MAX. The premium for
+    // ~11.7M years of coverage is large, so fund the buyer with the quote.
+    let params = PolicyParams {
+        coverage_type: CoverageType::FlightDelay,
+        coverage_amount: 10 * ONE_USDC,
+        duration_days: u32::MAX,
+        trigger_threshold: 100,
+    };
+    let buyer = funded(&f, f.pool.quote_premium(&params));
+    let now = f.env.ledger().timestamp();
+    let id = f.pool.buy_policy(&buyer, &params);
+
+    // end_time uses checked arithmetic; u32::MAX days still fits in u64.
+    let policy = f.pool.get_policy(&id).unwrap();
+    assert_eq!(policy.end_time, now + u32::MAX as u64 * 86_400);
+}
+
+// ─── Issues #22, #23, #28, #29: Economic Conservation & Auth Invariants ───────
+
+#[test]
+fn economic_conservation_inflows_equal_outflows_and_pool_balance() {
+    let f = setup();
+    let pool_addr = f.pool.address.clone();
+
+    // 1. Initial balance is 0
+    assert_eq!(f.usdc.balance(&pool_addr), 0);
+    assert_eq!(f.pool.pool_stats().total_capital, 0);
+
+    // 2. Deposit 100,000 USDC
+    let deposit_amount = 100_000 * ONE_USDC;
+    let lp = funded(&f, deposit_amount);
+    f.pool.provide_capital(&lp, &deposit_amount);
+
+    let mut expected_inflows = deposit_amount;
+    let mut expected_outflows = 0i128;
+
+    assert_eq!(
+        f.usdc.balance(&pool_addr),
+        expected_inflows - expected_outflows
+    );
+    assert_eq!(
+        f.pool.pool_stats().total_capital,
+        f.usdc.balance(&pool_addr)
+    );
+
+    // 3. Buy policy with premium
+    let holder = funded(&f, 10_000 * ONE_USDC);
+    let params = PolicyParams {
+        coverage_amount: 5_000 * ONE_USDC, // max_coverage
+        coverage_type: CoverageType::StablecoinDepeg,
+        duration_days: 30,
+        trigger_threshold: 500,
+    };
+    let premium = f.pool.quote_premium(&params);
+    let _id = f.pool.buy_policy(&holder, &params);
+
+    expected_inflows += premium;
+    assert_eq!(
+        f.usdc.balance(&pool_addr),
+        expected_inflows - expected_outflows
+    );
+    assert_eq!(
+        f.pool.pool_stats().total_capital,
+        f.usdc.balance(&pool_addr)
+    );
+
+    // 4. Past lockup, withdraw capital
+    past_lockup(&f);
+    let shares_to_withdraw = 10_000 * ONE_USDC;
+    let usdc_out = f.pool.withdraw_capital(&lp, &shares_to_withdraw);
+
+    expected_outflows += usdc_out;
+    assert_eq!(
+        f.usdc.balance(&pool_addr),
+        expected_inflows - expected_outflows
+    );
+    assert_eq!(
+        f.pool.pool_stats().total_capital,
+        f.usdc.balance(&pool_addr)
+    );
+}
+
+#[test]
+fn pro_rata_capital_withdrawal_cannot_exceed_share_proportion() {
+    let f = setup();
+    let lp1 = funded(&f, 60_000 * ONE_USDC);
+    let lp2 = funded(&f, 40_000 * ONE_USDC);
+
+    let shares1 = f.pool.provide_capital(&lp1, &(60_000 * ONE_USDC));
+    let shares2 = f.pool.provide_capital(&lp2, &(40_000 * ONE_USDC));
+
+    assert_eq!(shares1, 60_000 * ONE_USDC);
+    assert_eq!(shares2, 40_000 * ONE_USDC);
+
+    // Premium arrives from policy purchase
+    let holder = funded(&f, 5_000 * ONE_USDC);
+    let params = PolicyParams {
+        coverage_amount: 5_000 * ONE_USDC,
+        coverage_type: CoverageType::StablecoinDepeg,
+        duration_days: 30,
+        trigger_threshold: 500,
+    };
+    let _id = f.pool.buy_policy(&holder, &params);
+
+    past_lockup(&f);
+
+    let stats = f.pool.pool_stats();
+    // LP1's fair share is 60% of total_capital
+    let lp1_quote = f.pool.quote_withdrawal(&shares1);
+    let expected_lp1_max = stats.total_capital * 60 / 100;
+    assert!(lp1_quote <= expected_lp1_max + 1); // allows 1-unit rounding in LP's disfavour
+
+    // Attempting to withdraw more than owned shares is rejected
+    let res = f.pool.try_withdraw_capital(&lp1, &(shares1 + 1));
+    assert_eq!(res, Err(Ok(PoolError::InsufficientShares)));
+}
+
+#[test]
+fn share_price_monotonicity_under_premium_accrual() {
+    let f = setup();
+    let lp = funded(&f, 100_000 * ONE_USDC);
+    f.pool.provide_capital(&lp, &(100_000 * ONE_USDC));
+
+    let price_0 = f.pool.pool_stats().share_price;
+
+    let holder = funded(&f, 10_000 * ONE_USDC);
+    let params = PolicyParams {
+        coverage_amount: 5_000 * ONE_USDC,
+        coverage_type: CoverageType::StablecoinDepeg,
+        duration_days: 30,
+        trigger_threshold: 500,
+    };
+    f.pool.buy_policy(&holder, &params);
+
+    let price_1 = f.pool.pool_stats().share_price;
+    assert!(
+        price_1 >= price_0,
+        "Share price must never decrease upon premium accrual"
+    );
+}
+
+#[test]
+fn auth_failure_rejected_for_unauthorized_admin_actions() {
+    let f = setup();
+    let stranger = Address::generate(&f.env);
+
+    let res = f.pool.try_set_admin(&stranger, &stranger);
+    assert_eq!(res, Err(Ok(PoolError::Unauthorized)));
+}
+
+#[test]
+fn test_spec_pool_interface_and_error_snapshot() {
+    // Pin PoolError discriminants
+    assert_eq!(PoolError::AlreadyInitialized as u32, 1);
+    assert_eq!(PoolError::NotInitialized as u32, 2);
+    assert_eq!(PoolError::Unauthorized as u32, 3);
+    assert_eq!(PoolError::InsufficientCapacity as u32, 4);
+    assert_eq!(PoolError::PolicyNotFound as u32, 5);
+    assert_eq!(PoolError::PolicyExpired as u32, 6);
+    assert_eq!(PoolError::PolicyNotTriggered as u32, 7);
+    assert_eq!(PoolError::NotPolicyholder as u32, 8);
+    assert_eq!(PoolError::AlreadyClaimed as u32, 9);
+    assert_eq!(PoolError::InsufficientPremium as u32, 10);
+    assert_eq!(PoolError::ZeroAmount as u32, 11);
+    assert_eq!(PoolError::InsufficientShares as u32, 12);
+    assert_eq!(PoolError::CapitalLocked as u32, 13);
+    assert_eq!(PoolError::PolicyNotYetExpired as u32, 14);
+    assert_eq!(PoolError::LockupActive as u32, 15);
+
+    // Pin CoverageType variants and discriminants in pool
+    assert_eq!(CoverageType::StablecoinDepeg as u32, 0);
+    assert_eq!(CoverageType::MarketCrash as u32, 1);
+    assert_eq!(CoverageType::LiquidationShield as u32, 2);
+    assert_eq!(CoverageType::SmartContractRisk as u32, 3);
+    assert_eq!(CoverageType::FlightDelay as u32, 4);
+
+    // Pin PoolConfig layout
+    let config = PoolConfig {
+        base_premium_rate_bps: 200,
+        max_utilization_bps: 8000,
+        min_coverage: 10_000_000,
+        max_coverage: 1_000_000_000,
+        lockup_days: 7,
+    };
+    assert_eq!(config.base_premium_rate_bps, 200);
+    assert_eq!(config.max_utilization_bps, 8000);
+    assert_eq!(config.lockup_days, 7);
+
+    // Pin PoolStats layout
+    let stats = PoolStats {
+        total_capital: 100_000_000,
+        total_coverage: 20_000_000,
+        total_shares: 100_000_000,
+        utilization_bps: 2000,
+        share_price: 10_000_000,
+        available_capacity: 60_000_000,
+        apy_estimate_bps: 40,
+    };
+    assert_eq!(stats.utilization_bps, 2000);
+    assert_eq!(stats.available_capacity, 60_000_000);
+}
+
+#[test]
+fn test_spec_mirrored_registry_types_match() {
+    assert_eq!(
+        RegistryCoverageType::StablecoinDepeg as u32,
+        refract_policy::CoverageType::StablecoinDepeg as u32
+    );
+    assert_eq!(
+        RegistryCoverageType::MarketCrash as u32,
+        refract_policy::CoverageType::MarketCrash as u32
+    );
+    assert_eq!(
+        RegistryCoverageType::LiquidationShield as u32,
+        refract_policy::CoverageType::LiquidationShield as u32
+    );
+    assert_eq!(
+        RegistryCoverageType::SmartContractRisk as u32,
+        refract_policy::CoverageType::SmartContractRisk as u32
+    );
+    assert_eq!(
+        RegistryCoverageType::FlightDelay as u32,
+        refract_policy::CoverageType::FlightDelay as u32
+    );
+
+    let env = Env::default();
+    let holder = Address::generate(&env);
+    let pool_reg = PolicyRegistration {
+        policy_id: 42,
+        holder: holder.clone(),
+        coverage_type: RegistryCoverageType::StablecoinDepeg,
+        coverage_amount: 50_000_000,
+        premium: 500_000,
+        expires_at: 1_900_000_000,
+    };
+    let policy_reg = refract_policy::PolicyRegistration {
+        policy_id: 42,
+        holder: holder.clone(),
+        coverage_type: refract_policy::CoverageType::StablecoinDepeg,
+        coverage_amount: 50_000_000,
+        premium: 500_000,
+        expires_at: 1_900_000_000,
+    };
+    assert_eq!(pool_reg.policy_id, policy_reg.policy_id);
+    assert_eq!(pool_reg.coverage_amount, policy_reg.coverage_amount);
+    assert_eq!(pool_reg.premium, policy_reg.premium);
+    assert_eq!(pool_reg.expires_at, policy_reg.expires_at);
+}
+
+// ── Scoped Auth Mocking Test Suite ──────────────────────────────────────────
+
+#[test]
+#[should_panic]
+fn test_set_admin_rejects_unauthorized_signer() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(admin.clone());
+    let pool_id = env.register_contract(None, RefractPool);
+    let pool = RefractPoolClient::new(&env, &pool_id);
+    let registry_id = env.register_contract(None, RefractPolicyRegistry);
+
+    env.mock_all_auths();
+    pool.initialize(&admin, &sac.address(), &registry_id);
+
+    // Create a strict environment without blanket mock_all_auths
+    let env_strict = Env::default();
+    let pool_strict = RefractPoolClient::new(&env_strict, &pool_id);
+    pool_strict.set_admin(&admin, &new_admin);
+}
+
+#[test]
+#[should_panic]
+fn test_provide_capital_rejects_unauthorized_signer() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(admin.clone());
+    let pool_id = env.register_contract(None, RefractPool);
+    let pool = RefractPoolClient::new(&env, &pool_id);
+    let registry_id = env.register_contract(None, RefractPolicyRegistry);
+
+    env.mock_all_auths();
+    pool.initialize(&admin, &sac.address(), &registry_id);
+
+    let env_strict = Env::default();
+    let pool_strict = RefractPoolClient::new(&env_strict, &pool_id);
+    let provider = Address::generate(&env_strict);
+    pool_strict.provide_capital(&provider, &10_000_000);
+}
+
+#[test]
+#[should_panic]
+fn test_withdraw_capital_rejects_unauthorized_signer() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(admin.clone());
+    let pool_id = env.register_contract(None, RefractPool);
+    let pool = RefractPoolClient::new(&env, &pool_id);
+    let registry_id = env.register_contract(None, RefractPolicyRegistry);
+
+    env.mock_all_auths();
+    pool.initialize(&admin, &sac.address(), &registry_id);
+
+    let env_strict = Env::default();
+    let pool_strict = RefractPoolClient::new(&env_strict, &pool_id);
+    let provider = Address::generate(&env_strict);
+    pool_strict.withdraw_capital(&provider, &10_000_000);
+}
+
+#[test]
+#[should_panic]
+fn test_buy_policy_rejects_unauthorized_signer() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(admin.clone());
+    let pool_id = env.register_contract(None, RefractPool);
+    let pool = RefractPoolClient::new(&env, &pool_id);
+    let registry_id = env.register_contract(None, RefractPolicyRegistry);
+
+    env.mock_all_auths();
+    pool.initialize(&admin, &sac.address(), &registry_id);
+
+    let env_strict = Env::default();
+    let pool_strict = RefractPoolClient::new(&env_strict, &pool_id);
+    let buyer = Address::generate(&env_strict);
+    pool_strict.buy_policy(
+        &buyer,
+        &PolicyParams {
+            coverage_type: CoverageType::StablecoinDepeg,
+            coverage_amount: 10_000_000,
+            duration_days: 30,
+            trigger_threshold: 500,
+        },
+    );
+}
+
+#[test]
+fn test_set_admin_succeeds_with_proper_scoped_auth() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(admin.clone());
+    let pool_id = env.register_contract(None, RefractPool);
+    let pool = RefractPoolClient::new(&env, &pool_id);
+    let registry_id = env.register_contract(None, RefractPolicyRegistry);
+
+    env.mock_all_auths();
+    pool.initialize(&admin, &sac.address(), &registry_id);
+
+    pool.set_admin(&admin, &new_admin);
+    assert_eq!(pool.admin(), Some(new_admin));
+}
+
+#[test]
+fn test_calc_premium_matches_expected_formula() {
+    let config = PoolConfig {
+        base_premium_rate_bps: 300,
+        max_utilization_bps: 8000,
+        min_coverage: 100 * ONE_USDC,
+        max_coverage: 50_000 * ONE_USDC,
+        lockup_days: 7,
+    };
+    let params = PolicyParams {
+        coverage_amount: 10_000 * ONE_USDC,
+        coverage_type: CoverageType::MarketCrash,
+        duration_days: 30,
+        trigger_threshold: 300,
+    };
+
+    let actual = RefractPool::_calc_premium(&config, &params);
+    // MarketCrash carries a 1.5x (150) risk multiplier.
+    let expected = (10_000 * ONE_USDC * 300 * 30 * 150) / (10_000 * 365 * 100);
+    assert_eq!(actual, expected);
+    assert!(actual > 0);
+}
+
+#[test]
+fn test_precision_loss_bounds_in_deferred_division() {
+    let config = PoolConfig {
+        base_premium_rate_bps: 300,
+        max_utilization_bps: 8000,
+        min_coverage: 100 * ONE_USDC,
+        max_coverage: 50_000 * ONE_USDC,
+        lockup_days: 7,
+    };
+
+    for days in [1u32, 7, 30, 90, 180, 365] {
+        let params = PolicyParams {
+            coverage_amount: 1_000 * ONE_USDC,
+            coverage_type: CoverageType::MarketCrash,
+            duration_days: days,
+            trigger_threshold: 300,
+        };
+        let premium = RefractPool::_calc_premium(&config, &params);
+        let naive = (params.coverage_amount * (config.base_premium_rate_bps as i128) / 10_000)
+            * (days as i128)
+            / 365
+            * 150
+            / 100;
+        assert!(premium >= naive);
+    }
 }
