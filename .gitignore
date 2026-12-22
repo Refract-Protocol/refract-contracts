@@ -8,8 +8,18 @@ Cargo.lock.orig
 .soroban/
 deployments.local.json
 
-# Test snapshots (generated — do not commit)
-**/test_snapshots/
+# Misc
+*.orig
+*.bak
+*.tmp
+
+# Collected release artefacts (scripts/wasm_manifest.py)
+/dist
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
 
 # Editor / OS
 .DS_Store
@@ -17,20 +27,19 @@ deployments.local.json
 .idea/
 .vscode/*
 !.vscode/extensions.json
-*.iml
 
-# macOS
-.DS_Store
-.AppleDouble
-.LSOverride
-
-# Linux
-*~
-
-# Logs and temp
-*.log
+# Misc
+*.orig
+*.bak
 *.tmp
-*.temp
 
-# Kani output
-kani-logs/
+# Attestations produced by scripts/verify_build.sh (build artefacts, not source)
+/attestations/
+
+# Python bytecode and test artefacts (scripts/)
+__pycache__/
+*.pyc
+*.pyo
+
+# Temporary test output
+*.snap
