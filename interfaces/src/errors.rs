@@ -205,10 +205,7 @@ mod test {
             RefractError::InsufficientFunds
         );
         assert_eq!(
-            RefractError::from_invoke_result(
-                Err(InvokeError::Contract(7)),
-                RefractError::InvalidState
-            ),
+            RefractError::from_invoke_result(Err(InvokeError::Abort), RefractError::InvalidState),
             RefractError::InvalidState
         );
     }

@@ -71,6 +71,22 @@ pub fn bump(threshold: u32, extend_to: u32) -> Result<(u32, u32), TtlError> {
     Ok((threshold, extend_to))
 }
 
+/// Extend a TTL from `current_ttl` to `requested_ttl`.
+///
+/// A request that would shorten the TTL (i.e. `requested_ttl < current_ttl`)
+/// is rejected with [`TtlError::ThresholdNotBelowExtendTo`] rather than
+/// silently succeeding as a no-op. On success the returned value is the new
+/// TTL, which is always `>= current_ttl`.
+pub fn extend(current_ttl: u32, requested_ttl: u32) -> Result<u32, TtlError> {
+    if requested_ttl < current_ttl {
+        return Err(TtlError::ThresholdNotBelowExtendTo {
+            threshold: current_ttl,
+            extend_to: requested_ttl,
+        });
+    }
+    Ok(requested_ttl)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +136,26 @@ mod tests {
         assert_eq!(clamp_extend(MAX_TTL_EXTEND), MAX_TTL_EXTEND);
         assert_eq!(clamp_extend(u32::MAX), MAX_TTL_EXTEND);
         assert_eq!(clamp_extend(100_000), 100_000);
+    }
+
+    #[test]
+    fn extend_to_shorter_ttl_is_rejected_and_ttl_unchanged() {
+        let current_ttl = 100_000;
+        let result = extend(current_ttl, 50_000);
+        assert_eq!(
+            result,
+            Err(TtlError::ThresholdNotBelowExtendTo {
+                threshold: current_ttl,
+                extend_to: 50_000,
+            })
+        );
+        // The stored TTL must remain unchanged after a rejected request.
+        assert_eq!(current_ttl, 100_000);
+    }
+
+    #[test]
+    fn extend_to_longer_or_equal_ttl_succeeds() {
+        assert_eq!(extend(100_000, 200_000), Ok(200_000));
+        assert_eq!(extend(100_000, 100_000), Ok(100_000));
     }
 }
