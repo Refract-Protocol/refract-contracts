@@ -8,9 +8,29 @@ Cargo.lock.orig
 .soroban/
 deployments.local.json
 
+# Test snapshots (generated — do not commit)
+**/test_snapshots/
+
 # Editor / OS
 .DS_Store
 *.swp
 .idea/
 .vscode/*
 !.vscode/extensions.json
+*.iml
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Linux
+*~
+
+# Logs and temp
+*.log
+*.tmp
+*.temp
+
+# Kani output
+kani-logs/
