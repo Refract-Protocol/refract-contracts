@@ -12,7 +12,7 @@ crate-type = ["lib", "cdylib"]
 
 [dependencies]
 soroban-sdk = { workspace = true }
-sha2 = "0.10"
+sha2 = { version = "0.10", default-features = false }
 refract-math = { path = "../math" }
 
 [dev-dependencies]

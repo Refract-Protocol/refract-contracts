@@ -43,3 +43,5 @@ __pycache__/
 
 # Temporary test output
 *.snap
+testsnapshot/
+*testsnapshot*

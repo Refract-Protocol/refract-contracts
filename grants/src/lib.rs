@@ -46,6 +46,8 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 mod contract;
+pub mod audit;
+pub mod lifecycle_state;
 pub mod scoring;
 
 pub use contract::{

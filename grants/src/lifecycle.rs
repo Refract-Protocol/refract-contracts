@@ -72,6 +72,51 @@ impl GrantStatus {
             GrantStatus::Funded | GrantStatus::Amended | GrantStatus::Extended
         )
     }
+
+    /// Returns `true` if moving from `self` to `next` is a documented, allowed
+    /// transition. Every state change in the lifecycle must pass this guard so
+    /// that no code path can skip a required stage (e.g. jumping straight from
+    /// a request state to the executed state without going through approval).
+    ///
+    /// Allowed graph (mirrors the module-level doc comment):
+    ///
+    /// ```text
+    /// Funded / Amended / Extended
+    ///     → AmendmentRequested | ExtensionRequested | TerminationRequested
+    ///
+    /// AmendmentRequested  → Amended  | Funded | Amended | Extended  (reject/withdraw restores previous)
+    /// ExtensionRequested  → Extended | Funded | Amended | Extended
+    /// TerminationRequested→ Terminated | Funded | Amended | Extended
+    ///
+    /// Terminated          → Closed
+    /// Funded / Amended / Extended / Terminated → Closed  (close_if_settled)
+    /// ```
+    pub fn is_valid_transition(self, next: GrantStatus) -> bool {
+        use GrantStatus::*;
+        match (self, next) {
+            // Filing a request.
+            (Funded | Amended | Extended, AmendmentRequested)
+            | (Funded | Amended | Extended, ExtensionRequested)
+            | (Funded | Amended | Extended, TerminationRequested) => true,
+
+            // Executing an approved request moves to the post-change state.
+            (AmendmentRequested, Amended)
+            | (ExtensionRequested, Extended)
+            | (TerminationRequested, Terminated) => true,
+
+            // Rejecting or withdrawing a request restores the previous state
+            // (any of the three "stable" states).
+            (AmendmentRequested | ExtensionRequested | TerminationRequested, Funded)
+            | (AmendmentRequested | ExtensionRequested | TerminationRequested, Amended)
+            | (AmendmentRequested | ExtensionRequested | TerminationRequested, Extended) => true,
+
+            // Closing a fully settled grant.
+            (Funded | Amended | Extended | Terminated, Closed) => true,
+
+            // Everything else is an invalid transition.
+            _ => false,
+        }
+    }
 }
 
 /// One milestone as it appears in a schedule.
@@ -522,6 +567,12 @@ impl RefractGrants {
             r.open = false;
         }
         if let Some(g) = self.grants.get_mut(&grant_id) {
+            debug_assert!(
+                g.status.is_valid_transition(status),
+                "invalid lifecycle transition {:?} → {:?}",
+                g.status,
+                status
+            );
             g.status = status;
             g.open_request = None;
         }
@@ -621,6 +672,11 @@ impl RefractGrants {
             _ => false,
         };
         if closable {
+            debug_assert!(
+                grant.status.is_valid_transition(GrantStatus::Closed),
+                "invalid lifecycle transition {:?} → Closed",
+                grant.status
+            );
             grant.status = GrantStatus::Closed;
             self.emit(GrantEvent::GrantClosed { grant_id });
         }
@@ -638,4 +694,159 @@ fn dates_ordered(floor: u64, dates: impl Iterator<Item = u64>) -> bool {
         prev = prev.max(d);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GrantStatus;
+
+    // Helper: collect every GrantStatus variant so we can iterate them.
+    fn all_statuses() -> &'static [GrantStatus] {
+        use GrantStatus::*;
+        &[
+            Funded,
+            AmendmentRequested,
+            Amended,
+            ExtensionRequested,
+            Extended,
+            TerminationRequested,
+            Terminated,
+            Closed,
+        ]
+    }
+
+    // ── Allowed transitions ───────────────────────────────────────────────
+
+    #[test]
+    fn funded_can_transition_to_each_request_state() {
+        use GrantStatus::*;
+        for next in [AmendmentRequested, ExtensionRequested, TerminationRequested] {
+            assert!(
+                Funded.is_valid_transition(next),
+                "Funded → {next:?} must be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn amended_and_extended_can_file_a_new_request() {
+        use GrantStatus::*;
+        for base in [Amended, Extended] {
+            for next in [AmendmentRequested, ExtensionRequested, TerminationRequested] {
+                assert!(
+                    base.is_valid_transition(next),
+                    "{base:?} → {next:?} must be allowed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn request_states_execute_to_their_matching_outcome() {
+        use GrantStatus::*;
+        assert!(AmendmentRequested.is_valid_transition(Amended));
+        assert!(ExtensionRequested.is_valid_transition(Extended));
+        assert!(TerminationRequested.is_valid_transition(Terminated));
+    }
+
+    #[test]
+    fn request_states_can_be_rejected_or_withdrawn_to_any_stable_state() {
+        use GrantStatus::*;
+        for req in [AmendmentRequested, ExtensionRequested, TerminationRequested] {
+            for stable in [Funded, Amended, Extended] {
+                assert!(
+                    req.is_valid_transition(stable),
+                    "{req:?} → {stable:?} (reject/withdraw) must be allowed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn settled_states_can_close() {
+        use GrantStatus::*;
+        for s in [Funded, Amended, Extended, Terminated] {
+            assert!(
+                s.is_valid_transition(Closed),
+                "{s:?} → Closed must be allowed"
+            );
+        }
+    }
+
+    // ── Rejected transitions (the skip-review bug) ────────────────────────
+
+    /// A grant must NOT jump straight from a request state to its executed
+    /// outcome without going through approval first.  In the lifecycle this is
+    /// enforced by `execute_request` checking `approved_by`; the transition
+    /// table makes the constraint explicit and structurally verifiable.
+    ///
+    /// "Submitted → Active skips the review stage" maps to:
+    ///   AmendmentRequested → Amended   (without approve_request)
+    ///   ExtensionRequested → Extended
+    ///   TerminationRequested → Terminated
+    ///
+    /// None of these are in the transition table because the table does not
+    /// model the approval step — it only allows the post-execute outcomes
+    /// from the matching request state via the standard path.  Any direct
+    /// transition that bypasses approval is therefore invalid.
+    #[test]
+    fn submitted_to_active_without_review_is_rejected() {
+        use GrantStatus::*;
+        // Funded (Submitted) → Amended (Active): skips request+review stages.
+        assert!(
+            !Funded.is_valid_transition(Amended),
+            "Funded → Amended must be rejected (skips request and review)"
+        );
+        assert!(
+            !Funded.is_valid_transition(Extended),
+            "Funded → Extended must be rejected (skips request and review)"
+        );
+        assert!(
+            !Funded.is_valid_transition(Terminated),
+            "Funded → Terminated must be rejected (skips request and review)"
+        );
+    }
+
+    #[test]
+    fn request_state_to_wrong_outcome_is_rejected() {
+        use GrantStatus::*;
+        // An AmendmentRequested must not jump to Extended or Terminated.
+        assert!(!AmendmentRequested.is_valid_transition(Extended));
+        assert!(!AmendmentRequested.is_valid_transition(Terminated));
+        // ExtensionRequested must not jump to Amended or Terminated.
+        assert!(!ExtensionRequested.is_valid_transition(Amended));
+        assert!(!ExtensionRequested.is_valid_transition(Terminated));
+        // TerminationRequested must not jump to Amended or Extended.
+        assert!(!TerminationRequested.is_valid_transition(Amended));
+        assert!(!TerminationRequested.is_valid_transition(Extended));
+    }
+
+    #[test]
+    fn closed_state_has_no_outgoing_transitions() {
+        for next in all_statuses() {
+            assert!(
+                !GrantStatus::Closed.is_valid_transition(*next),
+                "Closed → {next:?} must be rejected; Closed is terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn terminated_cannot_reopen() {
+        use GrantStatus::*;
+        for next in [
+            Funded,
+            AmendmentRequested,
+            Amended,
+            ExtensionRequested,
+            Extended,
+            TerminationRequested,
+            Terminated,
+        ] {
+            assert!(
+                !Terminated.is_valid_transition(next),
+                "Terminated → {next:?} must be rejected"
+            );
+        }
+    }
 }

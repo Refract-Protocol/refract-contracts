@@ -51,6 +51,8 @@ pub enum LossError {
     ExceedsDeclaredAmount,
     /// The event counter overflowed.
     Overflow,
+    /// The declared loss amount exceeds the current recorded balance.
+    InsufficientBalance,
 }
 
 /// Loss events with their guardian set and attestation delay.
@@ -60,6 +62,9 @@ pub struct LossEvents {
     delay: u64,
     next_id: EventId,
     events: BTreeMap<EventId, LossEvent>,
+    /// Current balance from which loss events are drawn. A declared loss
+    /// amount must not exceed this value.
+    balance: i128,
 }
 
 impl LossEvents {
@@ -71,10 +76,26 @@ impl LossEvents {
             delay,
             next_id: 0,
             events: BTreeMap::new(),
+            balance: 0,
         }
     }
 
+    /// Sets the balance that loss events are drawn from. Call this whenever
+    /// the tracked capital changes (deposit, withdrawal, drawdown).
+    pub fn set_balance(&mut self, balance: i128) {
+        self.balance = balance;
+    }
+
+    /// The current tracked balance.
+    pub fn balance(&self) -> i128 {
+        self.balance
+    }
+
     /// Declares a loss event that justifies drawing up to `amount`.
+    ///
+    /// Returns [`LossError::InsufficientBalance`] if `amount` exceeds the
+    /// current balance, so over-sized losses are rejected before they can
+    /// cause arithmetic underflow when the balance is later reduced.
     pub fn declare(
         &mut self,
         amount: i128,
@@ -83,6 +104,9 @@ impl LossEvents {
     ) -> Result<EventId, LossError> {
         if amount <= 0 {
             return Err(LossError::InvalidAmount);
+        }
+        if amount > self.balance {
+            return Err(LossError::InsufficientBalance);
         }
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).ok_or(LossError::Overflow)?;
@@ -157,6 +181,7 @@ mod tests {
     #[test]
     fn drawdown_needs_an_attested_event_and_waits_out_the_delay() {
         let mut events = registry();
+        events.set_balance(1_000);
         let id = events.declare(500, EVIDENCE, 0).unwrap();
         assert_eq!(
             events.authorize_drawdown(id, 100, DAY * 2),
@@ -181,6 +206,7 @@ mod tests {
     #[test]
     fn drawdown_is_capped_at_the_declared_amount() {
         let mut events = registry();
+        events.set_balance(1_000);
         let id = events.declare(500, EVIDENCE, 0).unwrap();
         events.attest(id, 1, 0).unwrap();
         events.attest(id, 2, 0).unwrap();
@@ -193,6 +219,7 @@ mod tests {
     #[test]
     fn only_guardians_attest_and_a_repeat_attestation_counts_once() {
         let mut events = registry();
+        events.set_balance(1_000);
         let id = events.declare(500, EVIDENCE, 0).unwrap();
         assert_eq!(events.attest(id, 9, 0), Err(LossError::NotAGuardian));
 
@@ -213,5 +240,36 @@ mod tests {
             Err(LossError::NotFound)
         );
         assert_eq!(events.attest(42, 1, 0), Err(LossError::NotFound));
+    }
+
+    #[test]
+    fn declare_rejects_loss_exceeding_balance_and_leaves_balance_unchanged() {
+        let mut events = registry();
+        events.set_balance(400);
+
+        // An amount exactly equal to the balance is allowed.
+        assert!(events.declare(400, EVIDENCE, 0).is_ok());
+
+        // After reset, an amount one unit over the balance is rejected.
+        let mut events2 = registry();
+        events2.set_balance(400);
+        assert_eq!(
+            events2.declare(401, EVIDENCE, 0),
+            Err(LossError::InsufficientBalance)
+        );
+        // The balance must be unchanged after a rejected declaration.
+        assert_eq!(events2.balance(), 400);
+        // No event was stored.
+        assert!(events2.event(0).is_none());
+    }
+
+    #[test]
+    fn declare_at_zero_balance_rejects_any_positive_amount() {
+        let mut events = registry();
+        // balance defaults to 0
+        assert_eq!(
+            events.declare(1, EVIDENCE, 0),
+            Err(LossError::InsufficientBalance)
+        );
     }
 }
