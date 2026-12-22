@@ -101,3 +101,17 @@ pub fn validate_entry(entry: &EvidenceEntry) -> Result<(), BountyError> {
     }
     Ok(())
 }
+
+/// Verify that the submitted payload hash matches the committed evidence hash.
+///
+/// Returns `BountyError::EvidenceHashMismatch` when the hashes differ so the
+/// caller can distinguish a wrong hash from a malformed payload.
+pub fn verify_content_hash(
+    entry: &EvidenceEntry,
+    submitted_hash: &BytesN<32>,
+) -> Result<(), BountyError> {
+    if entry.content_hash != *submitted_hash {
+        return Err(BountyError::EvidenceHashMismatch);
+    }
+    Ok(())
+}
