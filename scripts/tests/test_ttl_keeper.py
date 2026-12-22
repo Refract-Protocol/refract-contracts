@@ -117,6 +117,41 @@ class TtlKeeperReportingTest(unittest.TestCase):
         self.assertIn("status=dry_run", err)
         self.assertEqual(json.loads(out)["results"][0]["action"], "dry_run_bump")
 
+    def _run_zero_scanned(self, action="bump"):
+        """Run with a config where no contracts have id/ttl_keys set."""
+        zero_config = {
+            "keeper": CONFIG["keeper"],
+            "contracts": [
+                {"name": "unset", "id": "", "ttl_keys": [], "bump_command": []},
+            ],
+        }
+        out, err = io.StringIO(), io.StringIO()
+        argv = [action, "--config", "/dev/null"]
+        with mock.patch.object(tk.tomllib, "load", return_value=zero_config), \
+             mock.patch.object(tk, "query_contract_ttl", return_value={
+                 "contract": "unset",
+                 "configured": False,
+                 "remaining_ttl": None,
+             }), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = tk.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_zero_scanned_exits_nonzero(self):
+        rc, _out, err = self._run_zero_scanned()
+        self.assertEqual(rc, 1)
+        self.assertIn("zero entries scanned", err)
+
+    def test_tick_summary_printed_to_stderr(self):
+        proc = subprocess.CompletedProcess(
+            [], 0, stdout=json.dumps({"tx_hash": "abc123", "status": "success"}), stderr=""
+        )
+        rc, _out, err = self.run_main(proc=proc)
+        self.assertEqual(rc, 0)
+        self.assertIn("tick summary:", err)
+        self.assertIn("scanned=1", err)
+        self.assertIn("extended=1", err)
+        self.assertIn("skipped=0", err)
+
 
 if __name__ == "__main__":
     unittest.main()
