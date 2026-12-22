@@ -139,19 +139,39 @@ pub fn is_allowed(env: &Env, recipient: &Address) -> bool {
 
 /// Fail with [`AllowlistError::NotAllowed`] if `recipient` is not `Allowed`.
 ///
+/// When rejection occurs an `al_reject` event is emitted with the offending
+/// address, the attempted `amount`, and the reason code so an operator
+/// watching the ledger can tell that a payout was blocked without reading
+/// the contract state.
+///
 /// Use this at every value-moving entrypoint:
 ///
 /// ```ignore
-/// common::allowlist::require_allowed(&env, &recipient)
+/// common::allowlist::require_allowed(&env, &recipient, amount)
 ///     .map_err(|_| MyError::RecipientNotAllowed)?;
 /// ```
-pub fn require_allowed(env: &Env, recipient: &Address) -> Result<(), AllowlistError> {
-    match status(env, recipient) {
+pub fn require_allowed(env: &Env, recipient: &Address, amount: i128) -> Result<(), AllowlistError> {
+    let raw = match status(env, recipient) {
         Some(ScreeningStatus::Allowed) => Ok(()),
         Some(ScreeningStatus::Blocked) => Err(AllowlistError::Blocked),
         None => Err(AllowlistError::NotListed),
+    };
+
+    if let Err(raw_err) = raw {
+        // Encode the specific reason for the event (1 = blocked, 2 = not listed)
+        // so an observer can distinguish the two rejection causes.
+        let reason_code: u32 = match raw_err {
+            AllowlistError::Blocked => 1,
+            AllowlistError::NotListed => 2,
+            AllowlistError::NotAllowed => 0,
+        };
+        env.events().publish(
+            (symbol_short!("al_reject"),),
+            (recipient.clone(), amount, reason_code),
+        );
+        return Err(AllowlistError::NotAllowed);
     }
-    .map_err(|_| AllowlistError::NotAllowed)
+    Ok(())
 }
 
 // ── TTL helper ────────────────────────────────────────────────────────────────
@@ -183,7 +203,7 @@ mod tests {
         let (env, addr) = setup();
         assert!(!is_allowed(&env, &addr));
         assert_eq!(
-            require_allowed(&env, &addr),
+            require_allowed(&env, &addr, 0),
             Err(AllowlistError::NotAllowed)
         );
     }
@@ -195,7 +215,7 @@ mod tests {
         assert_eq!(status(&env, &addr), None);
         assert!(!is_allowed(&env, &addr));
         assert_eq!(
-            require_allowed(&env, &addr),
+            require_allowed(&env, &addr, 0),
             Err(AllowlistError::NotAllowed)
         );
     }
@@ -205,7 +225,7 @@ mod tests {
         let (env, addr) = setup();
         allow(&env, &addr);
         assert!(is_allowed(&env, &addr));
-        assert_eq!(require_allowed(&env, &addr), Ok(()));
+        assert_eq!(require_allowed(&env, &addr, 0), Ok(()));
     }
 
     #[test]
@@ -215,7 +235,7 @@ mod tests {
         block(&env, &addr);
         assert!(!is_allowed(&env, &addr));
         assert_eq!(
-            require_allowed(&env, &addr),
+            require_allowed(&env, &addr, 0),
             Err(AllowlistError::NotAllowed)
         );
     }
@@ -227,7 +247,7 @@ mod tests {
         remove(&env, &addr);
         assert_eq!(status(&env, &addr), None);
         assert_eq!(
-            require_allowed(&env, &addr),
+            require_allowed(&env, &addr, 0),
             Err(AllowlistError::NotAllowed)
         );
     }
@@ -246,7 +266,7 @@ mod tests {
         let (env, addr) = setup();
         allow(&env, &addr);
         assert!(is_allowed(&env, &addr));
-        assert_eq!(require_allowed(&env, &addr), Ok(()));
+        assert_eq!(require_allowed(&env, &addr, 0), Ok(()));
     }
 
     #[test]
@@ -255,7 +275,7 @@ mod tests {
         // addr was never listed — must behave as NotAllowed
         assert!(!is_allowed(&env, &addr));
         assert_eq!(
-            require_allowed(&env, &addr),
+            require_allowed(&env, &addr, 0),
             Err(AllowlistError::NotAllowed)
         );
     }
