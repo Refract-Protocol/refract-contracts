@@ -22,6 +22,10 @@ LEGACY_BUDGETS = {
 DEFAULT_BUDGET = 70000
 TARGET_DIR = os.path.join("target", "wasm32-unknown-unknown", "release")
 OUTPUT_FILE = "wasm_sizes.json"
+BUDGET_HINT = (
+    "To raise a budget, update wasm-budgets.json and follow "
+    "docs/wasm-size-budget.md."
+)
 
 
 def first_existing(*paths):
@@ -63,6 +67,14 @@ def fmt_delta(current, baseline):
         return "—"
     delta = current - baseline
     return f"{delta:+d}" if delta else "0"
+
+
+def format_budget_failure(name, size, budget):
+    """Plain-text explanation printed when a contract exceeds its budget."""
+    return (
+        f"Budget exceeded: {name} is {size} bytes, budget is {budget} bytes. "
+        f"{BUDGET_HINT}"
+    )
 
 
 def measure_sizes():
@@ -110,6 +122,8 @@ def measure_sizes():
             f"| {name} | {size} | {prior if prior is not None else '—'} "
             f"| {fmt_delta(size, prior)} | {budget} | {status} |"
         )
+        if not within_budget:
+            print(format_budget_failure(name, size, budget))
 
     for name in sorted(set(budgets) - found):
         prior = (baseline.get(name) or {}).get("size_bytes")

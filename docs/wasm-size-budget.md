@@ -47,3 +47,9 @@ The build-and-measure script `scripts/measure_wasm_sizes.py` compiles contracts 
 ```bash
 python3 scripts/measure_wasm_sizes.py
 ```
+
+## Raising a Budget
+When a contract exceeds its budget, the script reports the contract name,
+measured size, and budget, and points at `wasm-budgets.json` and this
+document. To raise a budget, update the contract's entry in
+`wasm-budgets.json` and record the justification here.
