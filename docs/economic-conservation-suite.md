@@ -27,3 +27,22 @@ above are design notes only and are not executed by `cargo test`.
 
 Run the active checks with `cargo test --all` (or the individual crate's test
 command). See `SPEC.md` for the mathematical statements of the invariants.
+
+## Backstop conservation proptests
+
+Source file: [`backstop/src/proptest_conservation.rs`](../backstop/src/proptest_conservation.rs)
+
+This module contains property-based tests that drive `RefractBackstop` through
+random sequences of deposits, drawdowns, and withdrawals and assert conservation
+invariants after every step. See also [`docs/backstop-stress-testing.md`](backstop-stress-testing.md)
+for the deterministic scenario harness that complements these property tests.
+
+| Test name | Property asserted |
+|---|---|
+| `drawdowns_plus_remaining_stake_equal_deposits` | Across any sequence of deposits (`Op::Deposit`), drawdowns (`Op::Draw`), and partial exits (`Op::Exit`), the equation `deposited = total_capital + total_drawdowns + withdrawn` holds exactly after every operation. Additionally: (1) the token balance held by the backstop contract equals `total_capital`; (2) the token balance held by the pool address equals `total_drawdowns`; (3) `total_capital` is never negative; and (4) the sum of per-staker `drawdown_impact_of` values never exceeds `total_drawdowns`. |
+
+The test runs 32 cases by default (`ProptestConfig { cases: 32 }`), each
+consisting of 1–20 random operations drawn from the three operation types.
+Deposits and exits are attributed to one of three synthetic staker addresses;
+drawdown amounts are independent of any staker. A refused drawdown (amount
+exceeds capital) is verified to leave all state unchanged before moving on.

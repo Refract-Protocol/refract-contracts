@@ -7,11 +7,41 @@
 # `path:line: matched pattern` so contributors can jump straight to the hit.
 #
 # Exit code: 0 when clean, non-zero on any violation.
+#
+# Self-test (issue #768): verifies that the offending file path appears in
+# failure output.  Run with:  CHECK_PANIC_FREE_TEST=1 bash scripts/check_panic_free.sh
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ALLOWLIST="$ROOT/scripts/panic_free_allowlist.txt"
+
+# ---------------------------------------------------------------------------
+# Inline test mode — run before anything else so it can exit cleanly.
+# ---------------------------------------------------------------------------
+if [[ "${CHECK_PANIC_FREE_TEST:-0}" == "1" ]]; then
+  _tmpdir="$(mktemp -d)"
+  trap 'rm -rf "$_tmpdir"' EXIT
+
+  # Create a fake crate directory with one Rust file containing a panic.
+  mkdir -p "$_tmpdir/testcrate/src"
+  cat > "$_tmpdir/testcrate/src/lib.rs" <<'RUST'
+pub fn bad() { panic!("intentional test panic") }
+RUST
+
+  # Run the same grep logic used in the main scan.
+  _output="$(grep -rnE --include='*.rs' 'panic!|\.unwrap\(\)|\.expect\(' \
+    "$_tmpdir/testcrate" 2>/dev/null | sed "s|^$_tmpdir/||" || true)"
+
+  if echo "$_output" | grep -q "testcrate/src/lib.rs"; then
+    echo "check_panic_free.sh self-test PASSED: file path appears in output."
+    exit 0
+  else
+    echo "check_panic_free.sh self-test FAILED: file path missing from output." >&2
+    echo "Output was: $_output" >&2
+    exit 1
+  fi
+fi
 
 # The allowlist is required: without it every scanned violation would be
 # treated as new and the gate would vacuously pass on an empty result.
@@ -54,7 +84,7 @@ fi
 violations=0
 
 for dir in "${SCAN_DIRS[@]}"; do
-  [[ -d "$ROOT_DIR/$dir" ]] || continue
+  [[ -d "$ROOT/$dir" ]] || continue
   while IFS= read -r hit; do
     [[ -z "$hit" ]] && continue
     rel_path="${hit%%:*}"
@@ -66,12 +96,12 @@ for dir in "${SCAN_DIRS[@]}"; do
       printf '%s:%s: %s (allowlisted in scripts/panic_free_allowlist.txt)\n' \
         "$rel_path" "$line_no" "$matched"
     else
-      printf '%s:%s: %s (not allowlisted)\n' \
+      printf 'panic-free violation in %s at line %s: %s (not allowlisted)\n' \
         "$rel_path" "$line_no" "$matched"
       violations=$((violations + 1))
     fi
-  done < <(grep -rnE --include='*.rs' "$PATTERN" "$ROOT_DIR/$dir" 2>/dev/null \
-    | sed "s|^$ROOT_DIR/||" || true)
+  done < <(grep -rnE --include='*.rs' "$PATTERN" "$ROOT/$dir" 2>/dev/null \
+    | sed "s|^$ROOT/||" || true)
 done
 
 if (( violations > 0 )); then

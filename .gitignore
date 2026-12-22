@@ -40,6 +40,8 @@ deployments.local.json
 __pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
 
 # Temporary test output
 *.snap
+**/__snapshots__/

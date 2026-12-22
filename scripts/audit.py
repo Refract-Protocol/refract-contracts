@@ -269,6 +269,7 @@ def write_summary(report, rows, policy_errors, stale, today):
         f"(updated {db.get('last-updated', '?')}) · run on {today}",
         "",
     ]
+    total_findings = 0
     for title, sc in (
         ("Runtime: compiled into the deployed wasm", "runtime"),
         ("Build-time: proc-macros / build scripts", "build"),
@@ -279,6 +280,7 @@ def write_summary(report, rows, policy_errors, stale, today):
         if not mine:
             lines += ["", "No findings.", ""]
             continue
+        total_findings += len(mine)
         lines += ["", "| Advisory | Crate | Kind | Status |", "|---|---|---|---|"]
         for r in mine:
             link = f"[{r['id']}]({r['url']})" if r["url"] else r["id"]
@@ -286,11 +288,17 @@ def write_summary(report, rows, policy_errors, stale, today):
         lines.append("")
     if policy_errors or stale:
         lines.append("#### audit.toml")
-        lines += [f"- ❌ {m}" for m in policy_errors]
-        lines += [f"- ⚠️ `{s}` is stale (matches nothing)" for s in stale]
+        lines += [f"- X {m}" for m in policy_errors]
+        lines += [f"- WARN `{s}` is stale (matches nothing)" for s in stale]
+        total_findings += len(policy_errors) + len(stale)
         lines.append("")
+    lines.append(f"Total findings: {total_findings}")
 
     text = "\n".join(lines)
+    # Sanity check: the summary line must be present.
+    assert "Total findings:" in text, (
+        "audit.py write_summary: summary line missing from report (this is a bug)"
+    )
     print(text)
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if path:
@@ -299,4 +307,54 @@ def write_summary(report, rows, policy_errors, stale, today):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
+        sys.exit(_self_test_audit())
     sys.exit(main())
+# Inline self-check (issue #769): verify that write_summary always emits a
+# summary line.  Run with:  python3 scripts/audit.py --self-test
+# ---------------------------------------------------------------------------
+
+def _self_test_audit() -> int:
+    import io
+    import contextlib
+
+    # Minimal synthetic report with one dev finding.
+    fake_report = {
+        "database": {"advisory-count": 1, "last-updated": "2024-01-01", "source": "test"},
+        "lockfile": {"dependency-count": 5},
+        "vulnerabilities": {"list": []},
+        "warnings": {
+            "unmaintained": [
+                {
+                    "kind": "unmaintained",
+                    "advisory": {
+                        "id": "RUSTSEC-0000-0001",
+                        "title": "Test advisory",
+                        "url": "https://rustsec.org/advisories/RUSTSEC-0000-0001",
+                    },
+                    "package": {"name": "test-crate", "version": "1.0.0"},
+                }
+            ]
+        },
+    }
+
+    def fake_scope(name, version):
+        return "dev"
+
+    rows = findings(fake_report, fake_scope)
+    for r in rows:
+        r["status"] = "warning"
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        write_summary(fake_report, rows, [], [], datetime.date(2024, 1, 1))
+    output = buf.getvalue()
+
+    assert "Total findings:" in output, (
+        f"audit.py self-test FAILED: summary line not found in output.\nOutput was:\n{output}"
+    )
+    assert "#### Runtime:" in output or "#### Runtime" in output or "Runtime: compiled" in output, (
+        f"audit.py self-test FAILED: scope heading not found in output.\nOutput was:\n{output}"
+    )
+    print("audit.py self-test PASSED: summary line and section headings present.")
+    return 0
