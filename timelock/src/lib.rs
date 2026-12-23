@@ -219,6 +219,8 @@ pub enum TimelockError {
     NotFailed = 11,
     /// `retry` was called on an operation whose `eta` still lies in the future.
     RetryTooSoon = 12,
+    /// `retry` was called on an operation that has already been executed.
+    AlreadyExecuted = 13,
 }
 
 /// Capped keeper incentive for permissionless `execute_due`.
@@ -472,6 +474,12 @@ impl RefractTimelock {
             .persistent()
             .get(&DataKey::Operation(id))
             .ok_or(TimelockError::NotFound)?;
+
+        // Guard: reject retries on already-executed proposals explicitly so the
+        // caller gets a clear error rather than the generic NotFailed.
+        if op.status == OperationStatus::Executed {
+            return Err(TimelockError::AlreadyExecuted);
+        }
 
         if op.status != OperationStatus::Failed {
             return Err(TimelockError::NotFailed);

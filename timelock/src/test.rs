@@ -297,6 +297,80 @@ fn cancel_failed_op_succeeds() {
     assert_eq!(op.status, OperationStatus::Cancelled);
 }
 
+// ── Issue #754 — retry on already-executed proposal returns AlreadyExecuted ──
+
+mod recoverable_stub {
+    use soroban_sdk::{contract, contractimpl, Env, Symbol};
+
+    #[contract]
+    pub struct RecoverableStub;
+
+    #[contractimpl]
+    impl RecoverableStub {
+        /// Fails the first call, succeeds on subsequent ones.
+        pub fn try_once(env: Env) {
+            let attempts: u32 = env
+                .storage()
+                .instance()
+                .get(&Symbol::new(&env, "attempts"))
+                .unwrap_or(0);
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "attempts"), &(attempts + 1));
+            if attempts == 0 {
+                panic!("first attempt fails");
+            }
+        }
+
+        pub fn attempts(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, "attempts"))
+                .unwrap_or(0)
+        }
+    }
+}
+
+#[test]
+fn retry_after_failed_execution_applies_once_and_blocks_second_retry() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let tl_id = env.register_contract(None, RefractTimelock);
+    let target_id = env.register_contract(None, recoverable_stub::RecoverableStub);
+    let tl = RefractTimelockClient::new(&env, &tl_id);
+    let stub = recoverable_stub::RecoverableStubClient::new(&env, &target_id);
+    tl.initialize(&admin, &3600u64);
+
+    env.ledger().with_mut(|l| l.timestamp = 1_000_000);
+    let eta = env.ledger().timestamp() + 7_200;
+
+    let id = tl.queue(
+        &target_id,
+        &Symbol::new(&env, "try_once"),
+        &Vec::new(&env),
+        &eta,
+    );
+
+    // Advance past eta and attempt first execution — target panics → Failed.
+    env.ledger().with_mut(|l| l.timestamp = 1_010_000);
+    let _ = tl.try_execute(&id);
+    let op = tl.get_operation(&id).unwrap();
+    assert_eq!(op.status, OperationStatus::Failed);
+    assert_eq!(op.attempt_count, 1);
+
+    // Retry — target now succeeds on second call → Executed.
+    tl.retry(&id);
+    let op = tl.get_operation(&id).unwrap();
+    assert_eq!(op.status, OperationStatus::Executed);
+    // The proposal body ran exactly once successfully (attempt 1 failed, attempt 2 succeeded).
+    assert_eq!(stub.attempts(), 2);
+
+    // A second retry on the already-executed proposal must return AlreadyExecuted.
+    let res = tl.try_retry(&id);
+    assert_eq!(res, Err(Ok(TimelockError::AlreadyExecuted)));
+}
+
 #[test]
 fn expire_pending_op_succeeds() {
     let (env, admin, tl_id, target) = make_env();
