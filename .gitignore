@@ -28,7 +28,7 @@ deployments.local.json
 .vscode/*
 !.vscode/extensions.json
 
-# Misc
+# Misc (deduplicated)
 *.orig
 *.bak
 *.tmp
@@ -41,5 +41,19 @@ __pycache__/
 *.pyc
 *.pyo
 
-# Temporary test output
+# Temporary test output and test snapshots
 *.snap
+**/__snapshots__/
+*.snapshot
+
+# Profiling and coverage artefacts
+lcov.info
+*.profdata
+*.profraw
+tarpaulin-report.html
+cobertura.xml
+
+# Node / JS (tooling only — not contract code)
+node_modules/
+package-lock.json
+yarn.lock

@@ -25,7 +25,7 @@ fn stat(env: &Env, registry: &RefractPolicyRegistryClient, name: &str) -> i128 {
         .unwrap_or_default()
 }
 
-fn reg(policy_id: u64, holder: &Address, coverage_type: CoverageType) -> PolicyRegistration {
+fn reg(env: &Env, policy_id: u64, holder: &Address, coverage_type: CoverageType) -> PolicyRegistration {
     PolicyRegistration {
         policy_id,
         holder: holder.clone(),
@@ -33,6 +33,7 @@ fn reg(policy_id: u64, holder: &Address, coverage_type: CoverageType) -> PolicyR
         coverage_amount: 10_000_000,
         premium: 100_000,
         expires_at: 10_000_000,
+        rules: soroban_sdk::vec![env, 1u32],
     }
 }
 
@@ -45,7 +46,7 @@ fn total_and_active_policy_counters_invariants() {
             let holder = Address::generate(&env);
             for i in 1..=num_ops {
                 let pid = 1000 + (i as u64);
-                registry.register_policy(&pool, &reg(pid, &holder, CoverageType::StablecoinDepeg));
+                registry.register_policy(&pool, &reg(&env, pid, &holder, CoverageType::StablecoinDepeg));
                 if i % 2 == 0 {
                     registry.deactivate_policy(&pool, &pid);
                 }
@@ -69,7 +70,7 @@ fn per_holder_indexing_invariants() {
             let holder_b = Address::generate(&env);
             for i in 1..=count {
                 let pid_a = 5000 + (i as u64);
-                registry.register_policy(&pool, &reg(pid_a, &holder_a, CoverageType::FlightDelay));
+                registry.register_policy(&pool, &reg(&env, pid_a, &holder_a, CoverageType::FlightDelay));
 
                 let active_b = registry.get_holder_active_policy_ids(&holder_b);
                 prop_assert!(!active_b.contains(pid_a));
@@ -93,7 +94,7 @@ fn arbitrary_interleaving_deactivation_decrement_invariants() {
             let holder = Address::generate(&env);
             for i in 1..=batch_size {
                 let pid = 20_000 + (i as u64);
-                registry.register_policy(&pool, &reg(pid, &holder, CoverageType::MarketCrash));
+                registry.register_policy(&pool, &reg(&env, pid, &holder, CoverageType::MarketCrash));
             }
             prop_assert_eq!(stat(&env, &registry, "active_policies"), batch_size as i128);
 
@@ -135,7 +136,7 @@ fn direct_key_read_matches_scan_for_missing_id() {
             // Register some policies with ids in range [1000, 1000+count)
             for i in 1..=count {
                 let pid = 1000 + (i as u64);
-                registry.register_policy(&pool, &reg(pid, &holder, CoverageType::StablecoinDepeg));
+                registry.register_policy(&pool, &reg(&env, pid, &holder, CoverageType::StablecoinDepeg));
             }
             // missing_id is in range 200_000..200_050 — never registered
             let result = registry.try_get_policy(&missing_id);

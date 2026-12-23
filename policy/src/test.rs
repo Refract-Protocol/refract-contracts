@@ -33,7 +33,7 @@ fn setup<'a>() -> Fixture<'a> {
     }
 }
 
-fn registration(policy_id: u64, holder: &Address, ct: CoverageType) -> PolicyRegistration {
+fn registration(env: &Env, policy_id: u64, holder: &Address, ct: CoverageType) -> PolicyRegistration {
     PolicyRegistration {
         policy_id,
         holder: holder.clone(),
@@ -41,6 +41,19 @@ fn registration(policy_id: u64, holder: &Address, ct: CoverageType) -> PolicyReg
         coverage_amount: TEN_USDC,
         premium: TEN_USDC / 100,
         expires_at: 9_999_999_999,
+        rules: soroban_sdk::vec![env, 1u32],
+    }
+}
+
+fn empty_rule_registration(env: &Env, policy_id: u64, holder: &Address, ct: CoverageType) -> PolicyRegistration {
+    PolicyRegistration {
+        policy_id,
+        holder: holder.clone(),
+        coverage_type: ct,
+        coverage_amount: TEN_USDC,
+        premium: TEN_USDC / 100,
+        expires_at: 9_999_999_999,
+        rules: soroban_sdk::Vec::new(env),
     }
 }
 
@@ -51,7 +64,7 @@ fn register_indexes_policy_per_holder() {
 
     let id = f.registry.register_policy(
         &f.pool,
-        &registration(42, &holder, CoverageType::StablecoinDepeg),
+        &registration(&f.env, 42, &holder, CoverageType::StablecoinDepeg),
     );
     assert_eq!(id, 42);
 
@@ -71,11 +84,11 @@ fn get_holder_active_policy_ids_excludes_deactivated_policies() {
 
     f.registry.register_policy(
         &f.pool,
-        &registration(1, &holder, CoverageType::StablecoinDepeg),
+        &registration(&f.env, 1, &holder, CoverageType::StablecoinDepeg),
     );
     f.registry.register_policy(
         &f.pool,
-        &registration(2, &holder, CoverageType::MarketCrash),
+        &registration(&f.env, 2, &holder, CoverageType::MarketCrash),
     );
 
     // Both start active.
@@ -104,7 +117,7 @@ fn admin_may_register() {
     let holder = Address::generate(&f.env);
     let id = f.registry.register_policy(
         &f.admin,
-        &registration(7, &holder, CoverageType::MarketCrash),
+        &registration(&f.env, 7, &holder, CoverageType::MarketCrash),
     );
     assert_eq!(id, 7);
 }
@@ -117,7 +130,7 @@ fn stranger_cannot_register() {
     // mock_all_auths satisfies require_auth, but the principal check still rejects.
     let res = f.registry.try_register_policy(
         &stranger,
-        &registration(1, &holder, CoverageType::StablecoinDepeg),
+        &registration(&f.env, 1, &holder, CoverageType::StablecoinDepeg),
     );
     assert_eq!(res, Err(Ok(RegistryError::Unauthorized)));
 }
@@ -128,13 +141,13 @@ fn registering_a_duplicate_policy_id_is_rejected() {
     let holder = Address::generate(&f.env);
     f.registry.register_policy(
         &f.pool,
-        &registration(1, &holder, CoverageType::StablecoinDepeg),
+        &registration(&f.env, 1, &holder, CoverageType::StablecoinDepeg),
     );
 
     let other_holder = Address::generate(&f.env);
     let res = f.registry.try_register_policy(
         &f.pool,
-        &registration(1, &other_holder, CoverageType::MarketCrash),
+        &registration(&f.env, 1, &other_holder, CoverageType::MarketCrash),
     );
     assert_eq!(res, Err(Ok(RegistryError::PolicyAlreadyExists)));
 }
@@ -145,7 +158,7 @@ fn deactivate_flips_active_flag() {
     let holder = Address::generate(&f.env);
     let id = f.registry.register_policy(
         &f.pool,
-        &registration(1, &holder, CoverageType::StablecoinDepeg),
+        &registration(&f.env, 1, &holder, CoverageType::StablecoinDepeg),
     );
 
     f.registry.deactivate_policy(&f.pool, &id);
@@ -158,11 +171,11 @@ fn get_stats_tracks_total_and_active_policies_separately() {
     let holder = Address::generate(&f.env);
     f.registry.register_policy(
         &f.pool,
-        &registration(1, &holder, CoverageType::StablecoinDepeg),
+        &registration(&f.env, 1, &holder, CoverageType::StablecoinDepeg),
     );
     f.registry.register_policy(
         &f.pool,
-        &registration(2, &holder, CoverageType::MarketCrash),
+        &registration(&f.env, 2, &holder, CoverageType::MarketCrash),
     );
 
     let stats = f.registry.get_stats();
@@ -189,7 +202,7 @@ fn deactivating_an_already_inactive_policy_is_a_no_op() {
     let holder = Address::generate(&f.env);
     let id = f.registry.register_policy(
         &f.pool,
-        &registration(1, &holder, CoverageType::StablecoinDepeg),
+        &registration(&f.env, 1, &holder, CoverageType::StablecoinDepeg),
     );
 
     f.registry.deactivate_policy(&f.pool, &id);
@@ -260,14 +273,14 @@ fn repointing_pool_contract_changes_who_may_register_and_deactivate() {
     let holder = Address::generate(&f.env);
     let res = f.registry.try_register_policy(
         &f.pool,
-        &registration(1, &holder, CoverageType::StablecoinDepeg),
+        &registration(&f.env, 1, &holder, CoverageType::StablecoinDepeg),
     );
     assert_eq!(res, Err(Ok(RegistryError::Unauthorized)));
 
     // ...and the new pool address has it.
     let id = f.registry.register_policy(
         &new_pool,
-        &registration(1, &holder, CoverageType::StablecoinDepeg),
+        &registration(&f.env, 1, &holder, CoverageType::StablecoinDepeg),
     );
     assert_eq!(id, 1);
 }
@@ -413,7 +426,7 @@ fn test_adversarial_direct_registry_access_bypassing_pool() {
     let f = setup();
     let stranger = Address::generate(&f.env);
     let policy_id = 8888u64;
-    let reg = registration(policy_id, &stranger, CoverageType::StablecoinDepeg);
+    let reg = registration(&f.env, policy_id, &stranger, CoverageType::StablecoinDepeg);
 
     // Stranger cannot register a policy directly
     let res = f.registry.try_register_policy(&stranger, &reg);
@@ -442,7 +455,7 @@ fn test_systematic_policy_event_topics_and_payloads() {
     let policy_id = 999u64;
     f.registry.register_policy(
         &f.pool,
-        &registration(policy_id, &holder, CoverageType::MarketCrash),
+        &registration(&f.env, policy_id, &holder, CoverageType::MarketCrash),
     );
     let events = f.env.events().all();
     assert_eq!(events.len(), 1);
@@ -532,6 +545,7 @@ fn test_spec_policy_registry_interface_and_error_snapshot() {
         coverage_amount: 100_000_000,
         premium: 1_000_000,
         expires_at: 1_800_000_000,
+        rules: soroban_sdk::vec![&env, 1u32],
     };
     assert_eq!(reg.policy_id, 1);
     assert_eq!(reg.coverage_amount, 100_000_000);
@@ -548,6 +562,7 @@ fn test_spec_policy_registry_interface_and_error_snapshot() {
         expires_at: 1_800_000_000,
         is_active: true,
         created_at: 1_700_000_000,
+        rules: soroban_sdk::vec![&env, 1u32],
     };
     assert_eq!(record.policy_id, 1);
     assert!(record.is_active);
@@ -574,6 +589,7 @@ fn test_per_holder_indexing_unbounded_growth_boundary() {
             coverage_amount: 1_000_000,
             premium: 10_000,
             expires_at: 20_000_000,
+            rules: soroban_sdk::vec![&env, 1u32],
         };
         registry.register_policy(&pool, &reg);
     }
@@ -587,14 +603,41 @@ fn get_policy_returns_the_requested_policy_among_several() {
     let a = Address::generate(&f.env);
     let b = Address::generate(&f.env);
     f.registry
-        .register_policy(&f.pool, &registration(1, &a, CoverageType::StablecoinDepeg));
+        .register_policy(&f.pool, &registration(&f.env, 1, &a, CoverageType::StablecoinDepeg));
     f.registry
-        .register_policy(&f.pool, &registration(2, &b, CoverageType::StablecoinDepeg));
+        .register_policy(&f.pool, &registration(&f.env, 2, &b, CoverageType::StablecoinDepeg));
     f.registry
-        .register_policy(&f.pool, &registration(3, &a, CoverageType::StablecoinDepeg));
+        .register_policy(&f.pool, &registration(&f.env, 3, &a, CoverageType::StablecoinDepeg));
 
     let rec = f.registry.get_policy(&2);
     assert_eq!(rec.holder, b);
     assert_eq!(f.registry.get_policy(&3).holder, a);
     assert_eq!(f.registry.get_policy(&1).holder, a);
+}
+
+// ─── Issue #778: empty rule set must be rejected ──────────────────────────────
+
+#[test]
+fn registering_policy_with_empty_rule_set_is_rejected() {
+    let f = setup();
+    let holder = Address::generate(&f.env);
+
+    // An empty rule set must be rejected with InvalidPolicy (#778).
+    let res = f.registry.try_register_policy(
+        &f.pool,
+        &empty_rule_registration(&f.env, 1, &holder, CoverageType::StablecoinDepeg),
+    );
+    assert_eq!(res, Err(Ok(RegistryError::InvalidPolicy)));
+
+    // Confirm no record was stored.
+    let stored = f.registry.try_get_policy(&1);
+    assert_eq!(stored, Err(Ok(RegistryError::PolicyNotFound)));
+
+    // A non-empty rule set must still succeed.
+    let id = f.registry.register_policy(
+        &f.pool,
+        &registration(&f.env, 1, &holder, CoverageType::StablecoinDepeg),
+    );
+    assert_eq!(id, 1);
+    assert!(f.registry.get_policy(&1).is_active);
 }

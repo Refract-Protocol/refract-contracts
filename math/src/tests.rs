@@ -285,6 +285,24 @@ fn route_dust_table() {
 }
 
 #[test]
+fn checked_div_returns_error_on_zero_divisor() {
+    // Zero divisor must return DivisionByZero, never 0.
+    assert_eq!(checked_div(100, 0), Err(MathError::DivisionByZero));
+    assert_eq!(checked_div(0, 0), Err(MathError::DivisionByZero));
+    assert_eq!(checked_div(1, 0), Err(MathError::DivisionByZero));
+
+    // Non-zero divisor must return the floor quotient unchanged.
+    assert_eq!(checked_div(10, 2), Ok(5));
+    assert_eq!(checked_div(7, 2), Ok(3));
+    assert_eq!(checked_div(0, 5), Ok(0));
+    assert_eq!(checked_div(i128::MAX, 1), Ok(i128::MAX));
+
+    // Negative inputs are rejected.
+    assert_eq!(checked_div(-1, 2), Err(MathError::Negative));
+    assert_eq!(checked_div(10, -1), Err(MathError::Negative));
+}
+
+#[test]
 fn wide_multiply_matches_u128_when_it_fits() {
     let samples = [
         0u128,

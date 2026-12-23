@@ -257,6 +257,10 @@ pub enum RegistryError {
     NoPendingPoolContract = 6,
     PoolContractChangeNotReady = 7,
     NoPendingAdmin = 8, // Issue #88: no pending admin to accept
+    /// The policy registration is invalid (e.g. the rule set is empty).
+    /// A policy with no rules can never match anything, so it must be
+    /// rejected at registration time rather than stored as a silent no-op.
+    InvalidPolicy = 9,
 }
 
 /// Parameters for indexing a policy that the Pool contract already created.
@@ -278,6 +282,10 @@ pub struct PolicyRegistration {
     pub premium: i128,
     /// Unix timestamp when coverage expires.
     pub expires_at: u64,
+    /// Ordered list of rule IDs that govern this policy's evaluation.
+    /// Must contain at least one entry; an empty rule set is rejected at
+    /// registration time with [`RegistryError::InvalidPolicy`].
+    pub rules: Vec<u32>,
 }
 
 /// On-chain policy record stored in contract persistent storage.
@@ -300,6 +308,8 @@ pub struct PolicyRecord {
     pub is_active: bool,
     /// Unix timestamp when the policy was registered.
     pub created_at: u64,
+    /// Ordered list of rule IDs that govern this policy's evaluation.
+    pub rules: Vec<u32>,
 }
 
 /// A pending, delayed repoint of the trusted pool contract. Mirrors the
@@ -390,7 +400,15 @@ impl RefractPolicyRegistry {
             coverage_amount,
             premium,
             expires_at,
+            rules,
         } = reg;
+
+        // A policy with no rules can never match anything. Reject it at
+        // registration time so the registry never stores an unusable entry
+        // that silently returns no decision on evaluation (#778).
+        if rules.is_empty() {
+            return Err(RegistryError::InvalidPolicy);
+        }
 
         if env.storage().persistent().has(&DataKey::Policy(policy_id)) {
             return Err(RegistryError::PolicyAlreadyExists);
@@ -405,6 +423,7 @@ impl RefractPolicyRegistry {
             expires_at,
             is_active: true,
             created_at: env.ledger().timestamp(),
+            rules,
         };
 
         env.storage()
