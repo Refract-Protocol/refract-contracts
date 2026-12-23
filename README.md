@@ -226,3 +226,6 @@ We welcome contributors — see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and our [
 
 <!-- handsoff-issue-514 -->
 - #514: Oracle price feed treats a stale timestamp as fresh
+
+<!-- handsoff-issue-789 -->
+- #789: `scripts/contract_state.py` should print a short usage line when called with no subcommand
