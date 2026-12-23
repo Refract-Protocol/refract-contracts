@@ -49,4 +49,8 @@ pub enum TreasuryError {
     NotRequester = 5,
     NotAdmin = 6,
     ReentrancyDetected = 7,
+    /// The underlying token transfer returned an error.  The payment is not
+    /// recorded as completed and the recipient / amount are available in the
+    /// error context via the event log.
+    TransferFailed = 8,
 }

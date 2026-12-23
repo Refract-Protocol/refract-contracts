@@ -117,6 +117,65 @@ fn non_positive_amount_is_rejected() {
         .is_err());
 }
 
+// ── Issue #755 — transfer failure must not mark payment complete ──────────────
+
+#[soroban_sdk::contract]
+pub struct FailingToken;
+
+#[soroban_sdk::contractimpl]
+impl FailingToken {
+    /// Mimics the token interface but always panics on transfer.
+    pub fn transfer(_env: Env, _from: Address, _to: Address, _amount: i128) {
+        panic!("transfer always fails");
+    }
+    pub fn try_transfer(_env: Env, _from: Address, _to: Address, _amount: i128) {
+        panic!("transfer always fails");
+    }
+}
+
+#[test]
+fn failed_transfer_does_not_mark_payment_complete_and_returns_error() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let treasury_id = env.register_contract(None, RefractTreasury);
+    let client = RefractTreasuryClient::new(&env, &treasury_id);
+    let admin = Address::generate(&env);
+    client.initialize(&admin);
+
+    // Register a failing token — its transfer always reverts.
+    let failing_token_id = env.register_contract(None, FailingToken);
+
+    let requester = Address::generate(&env);
+    let payee = Address::generate(&env);
+
+    let req_id = client.submit_payment_request(
+        &requester,
+        &payee,
+        &failing_token_id,
+        &100,
+        &purpose(&env),
+    );
+    client.approve_payment_request(&admin, &req_id);
+
+    // Execute must return an error because the transfer fails.
+    let result = client.try_execute_payment_request(&admin, &req_id);
+    assert!(
+        result.is_err(),
+        "execute_payment_request must fail when transfer fails"
+    );
+
+    // The payment must NOT be recorded as Executed.
+    let request = client.get_payment_request(&req_id).unwrap();
+    assert_eq!(
+        request.status,
+        PaymentStatus::Approved,
+        "failed transfer must leave payment in Approved, not Executed"
+    );
+}
+
+// ── Reentrancy guard ──────────────────────────────────────────────────────────
+
 #[soroban_sdk::contract]
 pub struct HostileTreasuryToken;
 
