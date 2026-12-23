@@ -1,4 +1,4 @@
-#[path = "../../shared/fee.rs"]
+#[path = "../../shared/src/fee.rs"]
 mod fee;
 #[path = "../../shared/ttl.rs"]
 mod ttl;
