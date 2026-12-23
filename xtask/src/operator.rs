@@ -1423,8 +1423,33 @@ pub fn build_plan(
     }
 }
 
+/// Formats the resolved target line printed to stderr before any submission.
+///
+/// Returns a string of the form:
+/// `"target: network=<network>  contract=<contract_name>  id=<contract_id>"`
+///
+/// When a plan has multiple steps (e.g. `status` queries) the first step's
+/// contract is used as the representative target.
+pub fn format_target_line(plan: &OperatorPlan) -> String {
+    if let Some(first) = plan.steps.first() {
+        format!(
+            "target: network={}  contract={}  id={}",
+            plan.network.as_str(),
+            first.contract_name,
+            first.contract_id,
+        )
+    } else {
+        format!("target: network={}", plan.network.as_str())
+    }
+}
+
 /// Executes or dry-runs an [`OperatorPlan`].
 pub fn execute_plan(plan: &OperatorPlan, json_output: bool) -> Result<String, OperatorError> {
+    // Always print the resolved network and contract address to stderr before
+    // doing any work so the operator can verify the target before submission.
+    // Issue #758: print target before submitting.
+    eprintln!("{}", format_target_line(plan));
+
     if plan.dry_run {
         if json_output {
             return Ok(serde_json::to_string_pretty(plan).unwrap_or_default());
@@ -1716,6 +1741,53 @@ mod tests {
         assert!(prop_plan.steps[0]
             .to_shell_command()
             .contains("--amount 752500000"));
+    }
+
+    // ── Issue #758: format_target_line ────────────────────────────────────────
+
+    #[test]
+    fn format_target_line_uses_network_and_first_step_contract() {
+        let step = InvokeStep {
+            description: "test step".to_owned(),
+            contract_name: "refract_bounty".to_owned(),
+            contract_id: "CCRAI3MA5R4QX2CEWPFLQE427CVYL3CKNWUQ34ODEFOMEEOM3EYDOJKH".to_owned(),
+            network: "local".to_owned(),
+            rpc_url: "http://localhost:8000/rpc".to_owned(),
+            network_passphrase: "Standalone Network ; February 2017".to_owned(),
+            source: None,
+            read_only: true,
+            function: "balance".to_owned(),
+            args: vec![],
+        };
+        let plan = OperatorPlan {
+            domain: "bounty".to_owned(),
+            action: "status".to_owned(),
+            network: Network::Local,
+            dry_run: true,
+            mutating: false,
+            summary: serde_json::json!({}),
+            steps: vec![step],
+        };
+        let line = format_target_line(&plan);
+        assert_eq!(
+            line,
+            "target: network=local  contract=refract_bounty  id=CCRAI3MA5R4QX2CEWPFLQE427CVYL3CKNWUQ34ODEFOMEEOM3EYDOJKH"
+        );
+    }
+
+    #[test]
+    fn format_target_line_no_steps_shows_network_only() {
+        let plan = OperatorPlan {
+            domain: "bounty".to_owned(),
+            action: "status".to_owned(),
+            network: Network::Testnet,
+            dry_run: true,
+            mutating: false,
+            summary: serde_json::json!({}),
+            steps: vec![],
+        };
+        let line = format_target_line(&plan);
+        assert_eq!(line, "target: network=testnet");
     }
 
     #[test]

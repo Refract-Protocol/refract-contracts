@@ -18,7 +18,18 @@ proptest = "1.5.0"
 ```
 Member crates (`pool`, `policy`, `oracle`) inherit `soroban-sdk = { workspace = true }` and `soroban-sdk = { workspace = true, features = ["testutils"] }` in `[dev-dependencies]`. A single Dependabot PR updates all crates simultaneously.
 
+## Supply-chain policy gates
+
+The [`deny.toml`](../deny.toml) file at the repo root configures [`cargo-deny`](https://embarkstudios.github.io/cargo-deny/) and is enforced in CI alongside `cargo audit`. It governs:
+- MIT-compatible license allow-list for the full workspace.
+- crates.io-only source policy.
+- Yanked-crate and wildcard-version bans.
+- Advisory database checks (via RustSec).
+
+Run it locally with `cargo deny --workspace check advisories licenses bans sources`. Time-bounded advisory exceptions are tracked in `audit.toml` and enforced by `scripts/audit.py`; `deny.toml` handles the structural workspace-wide gates.
+
 ## SDK-Upgrade Verification Checklist
+
 Any PR upgrading `soroban-sdk` must pass the verification gate (`python3 scripts/verify_sdk_upgrade.py` in CI) confirming:
 1. **Contract-spec / ABI diff**: No breaking interface changes or unexpected export mutations.
 2. **Storage-key encoding equivalence**: `DataKey` representations match wire invariants.

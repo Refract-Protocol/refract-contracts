@@ -60,6 +60,31 @@ open items. Good first contributions:
 - Wiring `RefractPool.buy_policy` to call `RefractPolicyRegistry.register_policy`.
 - An `expire_policy` sweep that frees coverage from lapsed policies.
 
+## Static analysis gates
+
+Two configuration files at the repo root enforce code-quality and supply-chain policies in CI and locally.
+
+**`clippy.toml`** configures `cargo clippy`. It sets a cognitive-complexity ceiling for contract functions and bans `unwrap()` / `expect()` in production contract code (use typed `Result<T, E>` returns instead). Run the same check locally with:
+
+```bash
+cargo clippy --all-targets -- -D warnings
+```
+
+**`deny.toml`** configures [`cargo-deny`](https://embarkstudios.github.io/cargo-deny/). It enforces:
+- MIT-compatible license allow-list across the entire workspace.
+- crates.io-only source policy (no unverified git dependencies or alternate registries).
+- Yanked-crate ban and wildcard-version ban.
+- Advisory database checks (via RustSec).
+
+Run it locally with:
+
+```bash
+cargo install cargo-deny   # one-time
+cargo deny --workspace check advisories licenses bans sources
+```
+
+For the full supply-chain workflow, including how `soroban-sdk` upgrades are handled and how time-bounded advisory exceptions are tracked in `audit.toml`, see [`docs/dependency-updates.md`](./docs/dependency-updates.md).
+
 ## Commit & PR conventions
 
 - Use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `test:`, `docs:`, `refactor:`, `chore:`.
