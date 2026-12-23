@@ -15,6 +15,16 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ALLOWLIST="$ROOT/scripts/panic_free_allowlist.txt"
+
+# Print the allowlist path so contributors know which file the script is using.
+echo "Using allowlist: $ALLOWLIST"
+
+if [[ ! -f "$ALLOWLIST" ]]; then
+  echo "ERROR: allowlist file not found: $ALLOWLIST" >&2
+  exit 1
+fi
+echo "Allowlist found."
+
 CRATES=(backstop bounty grants treasury)
 PATTERN='panic!|\.unwrap\(\)|\.expect\('
 
