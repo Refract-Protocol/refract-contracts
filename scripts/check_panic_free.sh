@@ -52,6 +52,7 @@ if [[ -f "$ALLOWLIST" ]]; then
 fi
 
 violations=0
+first_offending_file=""
 
 for dir in "${SCAN_DIRS[@]}"; do
   [[ -d "$ROOT/$dir" ]] || continue
@@ -68,6 +69,9 @@ for dir in "${SCAN_DIRS[@]}"; do
     else
       printf '%s:%s: %s (not allowlisted)\n' \
         "$rel_path" "$line_no" "$matched"
+      if [[ -z "$first_offending_file" ]]; then
+        first_offending_file="$rel_path"
+      fi
       violations=$((violations + 1))
     fi
   done < <(grep -rnE --include='*.rs' "$PATTERN" "$ROOT/$dir" 2>/dev/null \
@@ -76,6 +80,9 @@ done
 
 if (( violations > 0 )); then
   printf '\npanic-free check failed: %d violation(s) not on the allowlist.\n' "$violations" >&2
+  if [[ -n "$first_offending_file" ]]; then
+    printf 'Offending file: %s\n' "$first_offending_file" >&2
+  fi
   printf 'Remove the unwrap()/expect()/panic! or, if it is pre-existing, add it to scripts/panic_free_allowlist.txt.\n' >&2
   exit 1
 fi

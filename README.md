@@ -193,3 +193,6 @@ cargo xtask backstop stake --network local --source alice --tranche senior --amo
 
 <!-- handsoff-issue-695 -->
 - #695: `docs/INVARIANTS.md` lists invariants that no longer have a matching assertion
+
+<!-- handsoff-issue-736 -->
+- #736: `docs/contract-registry.md` still points at the old `registry` crate path
