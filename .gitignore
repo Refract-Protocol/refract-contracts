@@ -22,6 +22,10 @@ deployments.local.json
 .env
 .env.*
 !.env.example
+# Python bytecode (scripts/)
+__pycache__/
+*.pyc
+*.pyo
 
 # Editor / OS
 .DS_Store
@@ -51,3 +55,7 @@ __pycache__/
 **/__snapshots__/
 testsnapshot/
 *testsnapshot*
+
+# Mutation testing output
+mutants.out/
+mutants.out.old/

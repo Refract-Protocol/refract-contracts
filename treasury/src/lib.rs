@@ -801,13 +801,32 @@ impl RefractTreasury {
             return Err(TreasuryError::InvalidState);
         }
         // Effects: transition to Executed and persist BEFORE outbound token transfer (CEI).
+        // If the transfer subsequently fails we roll the status back to Approved
+        // so the payment is not falsely marked complete.
         request.status = PaymentStatus::Executed;
         Self::save_request(&env, &request);
 
         // Interactions: outbound token transfer while reentrancy lock is held.
+        // Use try_transfer so a ledger-level error is caught here and propagated
+        // to the caller rather than silently dropped.
         let client = token::Client::new(&env, &request.token);
-        client.transfer(&env.current_contract_address(), &request.payee, &request.amount);
+        let transfer_result = client.try_transfer(
+            &env.current_contract_address(),
+            &request.payee,
+            &request.amount,
+        );
         Self::release_reentrancy_guard(&env);
+        if transfer_result.is_err() {
+            // Roll back: transfer failed, so the payment must not be recorded as
+            // completed. Revert to Approved so the admin may investigate and retry.
+            request.status = PaymentStatus::Approved;
+            Self::save_request(&env, &request);
+            env.events().publish(
+                (symbol_short!("pay_fail"), id),
+                (request.payee.clone(), request.amount),
+            );
+            return Err(TreasuryError::TransferFailed);
+        }
         env.events().publish((symbol_short!("pay_exec"), id), request.amount);
         Ok(())
     }

@@ -6,6 +6,7 @@
 
 pub mod allowlist;
 pub mod facility;
+pub mod fee;
 pub mod guardians;
 pub mod loss_event;
 pub mod ttl;

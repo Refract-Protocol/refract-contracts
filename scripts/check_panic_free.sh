@@ -50,6 +50,14 @@ if [ ! -f "$ALLOWLIST" ]; then
   echo "error: allowlist file not found: $ALLOWLIST" >&2
   exit 1
 fi
+
+# Print the allowlist path so contributors know which file the script is using.
+echo "Using allowlist: $ALLOWLIST"
+
+if [[ ! -f "$ALLOWLIST" ]]; then
+  echo "ERROR: allowlist file not found: $ALLOWLIST" >&2
+echo "Allowlist found."
+
 CRATES=(backstop bounty grants treasury)
 PATTERN='panic!|\.unwrap\(\)|\.expect\('
 
