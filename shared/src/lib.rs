@@ -32,6 +32,8 @@ mod tests {
 use super::version::{self, Version};
 use super::validate_ttl_extension;
 use super::guardians::{self, GuardianError};
+    use super::version;
+    use super::withdrawal_queue::{self, WithdrawalQueue};
 
     #[test]
     fn version_accessor_matches_constant() {
@@ -79,4 +81,11 @@ use super::guardians::{self, GuardianError};
         assert!(set.contains(1));
         assert!(set.contains(2));
         assert!(!set.contains(3));
+
+    fn enqueue_returns_error_when_queue_is_full() {
+        let mut queue = WithdrawalQueue::new();
+        for i in 0..withdrawal_queue::CAPACITY {
+            assert!(queue.enqueue(i as u64).is_ok());
+        }
+        assert!(queue.enqueue(withdrawal_queue::CAPACITY as u64).is_err());
 }

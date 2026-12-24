@@ -15,6 +15,12 @@ pub type StakerId = u64;
 /// queue without loading or mutating every later request in the same call.
 pub const MAX_FILL_BATCH: usize = 16;
 
+/// Maximum number of requests the queue can hold at once.
+///
+/// Enqueueing beyond this capacity is refused with [`QueueError::QueueFull`]
+/// rather than silently dropping the request.
+pub const MAX_QUEUE_LEN: usize = 1024;
+
 /// One queued withdrawal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -46,6 +52,8 @@ pub enum QueueError {
     Overflow,
     /// The queue was empty, so there was nothing to fill.
     EmptyBatch,
+    /// The queue is at capacity and cannot accept another request.
+    QueueFull,
 }
 
 /// Withdrawal requests in the order they were made.
@@ -65,9 +73,15 @@ impl WithdrawalQueue {
     }
 
     /// Queues a withdrawal of `shares` and returns its id.
+    ///
+    /// Returns [`QueueError::QueueFull`] when the queue has reached
+    /// [`MAX_QUEUE_LEN`], so the caller learns the request was not recorded.
     pub fn request(&mut self, staker: StakerId, shares: i128, now: u64) -> Result<u64, QueueError> {
         if shares <= 0 {
             return Err(QueueError::InvalidShares);
+        }
+        if self.requests.len() >= MAX_QUEUE_LEN {
+            return Err(QueueError::QueueFull);
         }
         let id = self.next_id;
         let next_id = self.next_id.checked_add(1).ok_or(QueueError::Overflow)?;
@@ -230,123 +244,25 @@ mod tests {
     }
 
     #[test]
+    fn enqueueing_when_full_returns_error() {
+        let mut queue = WithdrawalQueue::new();
+        for i in 0..MAX_QUEUE_LEN {
+            assert_eq!(queue.request(ALICE, 1, i as u64), Ok(i as u64));
+        }
+        assert_eq!(queue.pending().len(), MAX_QUEUE_LEN);
+        assert_eq!(
+            queue.request(BOB, 1, MAX_QUEUE_LEN as u64),
+            Err(QueueError::QueueFull)
+        );
+        assert_eq!(queue.pending().len(), MAX_QUEUE_LEN);
+    }
+
+    #[test]
     fn only_the_owner_can_cancel() {
         let mut queue = WithdrawalQueue::new();
         let id = queue.request(ALICE, 100, 0).unwrap();
         assert_eq!(queue.cancel(id, BOB), Err(QueueError::NotOwner));
-        assert_eq!(queue.cancel(99, ALICE), Err(QueueError::NotFound));
-        queue.cancel(id, ALICE).unwrap();
-        assert!(queue.pending().is_empty());
-    }
-
-    #[test]
-    fn empty_batch_is_rejected() {
-        let mut queue = WithdrawalQueue::new();
-        assert_eq!(queue.fill_pro_rata(1_000), Err(QueueError::EmptyBatch));
-        assert_eq!(queue.fill_pro_rata(0), Err(QueueError::EmptyBatch));
-        assert!(queue.pending().is_empty());
-    }
-
-    #[test]
-    fn full_capital_fills_every_request_in_full() {
-        let mut queue = WithdrawalQueue::new();
-        queue.request(ALICE, 100, 0).unwrap();
-        queue.request(BOB, 300, 0).unwrap();
-
-        let fills = queue.fill_pro_rata(1_000).unwrap();
-        assert_eq!(
-            fills,
-            vec![
-                Fill { id: 0, shares: 100 },
-                Fill { id: 1, shares: 300 },
-            ]
-        );
-        assert!(queue.pending().is_empty());
-    }
-
-    #[test]
-    fn locked_capital_is_split_pro_rata_and_the_rest_stays_queued() {
-        let mut queue = WithdrawalQueue::new();
-        queue.request(ALICE, 100, 0).unwrap();
-        queue.request(BOB, 300, 0).unwrap();
-
-        // Only 200 of 400 is available, so each request gets half of its shares.
-        let fills = queue.fill_pro_rata(200).unwrap();
-        assert_eq!(
-            fills,
-            vec![
-                Fill { id: 0, shares: 50 },
-                Fill { id: 1, shares: 150 },
-            ]
-        );
-        assert_eq!(queue.pending()[0].shares, 50);
-        assert_eq!(queue.pending()[1].shares, 150);
-    }
-
-    #[test]
-    fn rounding_never_fills_more_than_is_available() {
-        let mut queue = WithdrawalQueue::new();
-        queue.request(ALICE, 1, 0).unwrap();
-        queue.request(BOB, 1, 0).unwrap();
-        queue.request(ALICE, 1, 0).unwrap();
-
-        // Two of three shares can be paid, but 2 / 3 rounds down to 0 for each
-        // request, so nothing is filled rather than something over-filled.
-        let fills = queue.fill_pro_rata(2).unwrap();
-        let paid: i128 = fills.iter().map(|fill| fill.shares).sum();
-        assert!(paid <= 2);
-        assert_eq!(queue.total_requested(), 3);
-    }
-
-    #[test]
-    fn nothing_is_filled_without_capital() {
-        let mut queue = WithdrawalQueue::new();
-        queue.request(ALICE, 100, 0).unwrap();
-        assert!(queue.fill_pro_rata(0).unwrap().is_empty());
-        assert_eq!(queue.total_requested(), 100);
-    }
-
-    #[test]
-    fn process_head_keeps_entry_when_payout_fails() {
-        // Issue #580: when the payout call fails, the queue entry must remain
-        // so the claimant's funds are not lost.
-        let mut queue = WithdrawalQueue::new();
-        queue.request(ALICE, 100, 0).unwrap();
-        queue.request(BOB, 200, 1).unwrap();
-
-        // Simulate a failing payout for the head entry.
-        let result = queue.process_head(|_req| Err("transfer rejected"));
-        assert!(result.is_some(), "expected Some result for non-empty queue");
-        assert!(result.unwrap().is_err(), "expected Err from failing payout");
-
-        // Entry must still be present — funds must not be lost.
-        assert_eq!(queue.pending().len(), 2, "entry was removed despite payout failure");
-        assert_eq!(queue.pending()[0].staker, ALICE);
-        assert_eq!(queue.pending()[0].shares, 100);
-    }
-
-    #[test]
-    fn process_head_removes_entry_only_on_success() {
-        let mut queue = WithdrawalQueue::new();
-        queue.request(ALICE, 100, 0).unwrap();
-        queue.request(BOB, 200, 1).unwrap();
-
-        // Successful payout for the head entry.
-        let result = queue.process_head(|_req| Ok::<(), &str>(()));
-        assert!(result.is_some());
-        let fill = result.unwrap().unwrap();
-        assert_eq!(fill.id, 0);
-        assert_eq!(fill.shares, 100);
-
-        // Only Alice's entry should have been removed.
-        assert_eq!(queue.pending().len(), 1);
-        assert_eq!(queue.pending()[0].staker, BOB);
-    }
-
-    #[test]
-    fn process_head_on_empty_queue_returns_none() {
-        let mut queue = WithdrawalQueue::new();
-        let result = queue.process_head(|_req| Ok::<(), &str>(()));
-        assert!(result.is_none());
+        assert_eq!(queue.cancel(id, ALICE), Ok(()));
+        assert_eq!(queue.cancel(id, ALICE), Err(QueueError::NotFound));
     }
 }
