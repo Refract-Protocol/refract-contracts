@@ -196,3 +196,8 @@ cargo xtask backstop stake --network local --source alice --tranche senior --amo
 
 <!-- handsoff-issue-736 -->
 - #736: `docs/contract-registry.md` still points at the old `registry` crate path
+<!-- handsoff-issue-514 -->
+- #514: Oracle price feed treats a stale timestamp as fresh
+
+<!-- handsoff-issue-725 -->
+- #725: `pool::pricing` recomputes the fee split on every quote in a batch
