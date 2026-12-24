@@ -150,9 +150,8 @@ fn double_approval_does_not_inflate_count() {
         &Symbol::new(&env, "set_value"),
         &stub_args(&env, 5),
     );
-    // owner0 approves again — should be rejected as a duplicate.
-    let res = ms.try_approve(&owner0, &id);
-    assert_eq!(res, Err(Ok(MultisigError::AlreadyApproved)));
+    // owner0 approves again — should be no-op.
+    ms.approve(&owner0, &id);
 
     // Still only 1 approval.
     let proposal = ms.get_proposal(&id).unwrap();

@@ -51,9 +51,6 @@ impl LineItem {
 pub struct Budget {
     governance: Account,
     lines: BTreeMap<(GrantId, Category), LineItem>,
-    /// Debits recorded during the current ledger that have not yet been
-    /// reflected in `lines`. Keyed by (grant, category).
-    pending: BTreeMap<(GrantId, Category), i128>,
 }
 
 impl Budget {
@@ -62,7 +59,6 @@ impl Budget {
         Self {
             governance,
             lines: BTreeMap::new(),
-            pending: BTreeMap::new(),
         }
     }
 
@@ -103,58 +99,14 @@ impl Budget {
             .lines
             .get_mut(&(grant, category))
             .ok_or(BudgetError::NoLine)?;
-        let pending = self
-            .pending
-            .get(&(grant, category))
-            .copied()
-            .unwrap_or(0);
         let disbursed = line
             .disbursed
-            .checked_add(pending)
-            .ok_or(BudgetError::Overflow)?
             .checked_add(amount)
             .ok_or(BudgetError::Overflow)?;
         if disbursed > line.allocated {
             return Err(BudgetError::OverBudget);
         }
         line.disbursed = disbursed;
-        self.pending.remove(&(grant, category));
-        Ok(())
-    }
-
-    /// Records an in-flight debit for the current ledger without yet applying
-    /// it to the line. Subsequent `disburse` calls in the same ledger account
-    /// for it, so two settlements cannot jointly exceed the allocation.
-    pub fn record_pending_debit(
-        &mut self,
-        caller: Account,
-        grant: GrantId,
-        category: Category,
-        amount: i128,
-    ) -> Result<(), BudgetError> {
-        self.require_governance(caller)?;
-        if amount <= 0 {
-            return Err(BudgetError::InvalidAmount);
-        }
-        let line = self
-            .lines
-            .get(&(grant, category))
-            .ok_or(BudgetError::NoLine)?;
-        let pending = self
-            .pending
-            .get(&(grant, category))
-            .copied()
-            .unwrap_or(0);
-        let total = line
-            .disbursed
-            .checked_add(pending)
-            .ok_or(BudgetError::Overflow)?
-            .checked_add(amount)
-            .ok_or(BudgetError::Overflow)?;
-        if total > line.allocated {
-            return Err(BudgetError::OverBudget);
-        }
-        self.pending.insert((grant, category), pending + amount);
         Ok(())
     }
 
@@ -240,23 +192,5 @@ mod tests {
             budget.disburse(GOVERNANCE, GRANT, DEV, 0),
             Err(BudgetError::InvalidAmount)
         );
-    }
-
-    #[test]
-    fn two_settlements_in_one_ledger_cannot_exceed_the_cap() {
-        let mut budget = budget();
-        budget
-            .record_pending_debit(GOVERNANCE, GRANT, DEV, 600)
-            .unwrap();
-        assert_eq!(
-            budget.record_pending_debit(GOVERNANCE, GRANT, DEV, 500),
-            Err(BudgetError::OverBudget)
-        );
-        budget.disburse(GOVERNANCE, GRANT, DEV, 600).unwrap();
-        assert_eq!(
-            budget.disburse(GOVERNANCE, GRANT, DEV, 500),
-            Err(BudgetError::OverBudget)
-        );
-        assert_eq!(budget.line(GRANT, DEV).unwrap().disbursed, 600);
     }
 }

@@ -19,8 +19,6 @@ pub enum GuardianError {
     AlreadyGuardian,
     /// The address is not a guardian.
     NotAGuardian,
-    /// The address is not a known guardian, so it cannot be removed.
-    UnknownGuardian,
     /// The threshold is zero, or larger than the number of guardians.
     InvalidThreshold,
 }
@@ -79,7 +77,7 @@ impl GuardianSet {
     /// Removes a guardian. Refused if the threshold would no longer be reachable.
     pub fn remove(&mut self, guardian: Guardian) -> Result<(), GuardianError> {
         if !self.contains(guardian) {
-            return Err(GuardianError::UnknownGuardian);
+            return Err(GuardianError::NotAGuardian);
         }
         validate(self.guardians.len() - 1, self.threshold)?;
         self.guardians.remove(&guardian);
@@ -167,15 +165,7 @@ mod tests {
         let mut tight = GuardianSet::new([1, 2], 2).unwrap();
         assert_eq!(tight.remove(1), Err(GuardianError::InvalidThreshold));
         assert!(tight.contains(1));
-        assert_eq!(tight.remove(9), Err(GuardianError::UnknownGuardian));
-    }
-
-    #[test]
-    fn removing_an_unknown_guardian_errors_and_leaves_the_set_unchanged() {
-        let mut set = set();
-        let before = set.clone();
-        assert_eq!(set.remove(9), Err(GuardianError::UnknownGuardian));
-        assert_eq!(set, before);
+        assert_eq!(tight.remove(9), Err(GuardianError::NotAGuardian));
     }
 
     #[test]

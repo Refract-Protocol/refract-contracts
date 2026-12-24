@@ -88,10 +88,7 @@ pub struct ReportManifest {
 
 /// Reject entries that are malformed or that try to pre-set a reviewer decision.
 pub fn validate_entry(entry: &EvidenceEntry) -> Result<(), BountyError> {
-    if entry.size == 0 {
-        return Err(BountyError::EmptyEvidencePayload);
-    }
-    if entry.media_type.is_empty() {
+    if entry.size == 0 || entry.media_type.is_empty() {
         return Err(BountyError::InvalidEvidence);
     }
     if let Some(uri) = &entry.uri {

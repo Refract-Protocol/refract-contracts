@@ -5,11 +5,6 @@ source_account = "ttl-keeper"
 stellar_cli = "stellar"
 threshold = 17280
 extend_to = 535680
-# Reload the ledger snapshot when its mtime changes between ticks.
-# Set to false to keep the snapshot loaded once for the whole run.
-reload_on_change = true
-max_retries = 3
-backoff_seconds = 5
 
 [[contracts]]
 name = "backstop"

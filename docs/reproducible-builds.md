@@ -5,16 +5,15 @@ deployed on Stellar was built from the reviewed source.
 
 ## Prerequisites
 
-`scripts/verify_build.sh` needs `cargo`, `rustup`, and the
-`wasm32-unknown-unknown` target. Install them before running the script:
+`scripts/verify_build.sh` needs the `wasm32-unknown-unknown` target. Install it
+before running the script:
 
 ```bash
 rustup target add wasm32-unknown-unknown
 ```
 
-If a required tool or the target is missing, the script stops before building
-and prints a one-line install hint instead of a bare command-not-found or
-cargo error.
+If the target is missing, the script stops before building and prints this
+install hint instead of a bare cargo error.
 
 ## What the script checks
 

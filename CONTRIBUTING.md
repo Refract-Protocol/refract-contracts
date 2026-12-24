@@ -1,26 +1,22 @@
-# Contributing
+# Contributing to Refract Contracts
 
-Thanks for your interest in contributing! This guide covers the local development loop and the expectations for pull requests.
+Thanks for your interest in improving Refract! This repo holds the Soroban
+contracts, so contributions here touch protocol-critical code — we keep the bar
+high, but we'll help you get there.
 
-## Getting started
+## Ground rules
 
-1. Fork the repository and clone your fork.
-2. Install the Rust toolchain (stable) and `cargo`.
-3. Run the test suite:
+- Be respectful. We follow the [Code of Conduct](./CODE_OF_CONDUCT.md).
+- Discuss non-trivial changes in an issue **before** opening a PR.
+- Every behavioural change needs a test.
+- Security-sensitive findings go to the process in [`SECURITY.md`](./SECURITY.md), **not** a public issue.
 
 ## Getting set up
 
 ```bash
 rustup target add wasm32-unknown-unknown
-# Snapshot tests require the fixture at snapshot_harness/fixtures/testnet-ledger.json;
-# see snapshot_harness/fixtures/README.md for how it is produced.
 cargo test          # quick local loop; should pass on a clean checkout
 ```
-```
-cargo test
-```
-
-`cargo test` should pass on a clean checkout. If a test depends on a generated fixture that is not committed, the test will skip with a message pointing at the relevant `README.md` describing how to regenerate it.
 
 ## Development workflow
 
@@ -29,7 +25,7 @@ cargo test
 3. Run the full local gate — CI runs exactly this:
    ```bash
    cargo fmt --all --check
-   cargo clippy --all-targets --all-features -- -D warnings
+   cargo clippy --all-targets -- -D warnings
    cargo test --all
    cargo build --target wasm32-unknown-unknown --release
    ```
@@ -50,17 +46,6 @@ cargo test
 5. Open a PR against `main` and fill in the template at
    [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md).
 
-## Lint and dependency configuration
-
-Two config files at the repository root change how the local gate behaves:
-
-- [`clippy.toml`](./clippy.toml) — configures the lint thresholds used by the
-  clippy invocation in CI. If a clippy failure looks like it comes from a
-  threshold rather than your code, check this file.
-- [`deny.toml`](./deny.toml) — configures the supply-chain and licence checks
-  that must be run when dependencies change. If `cargo deny check` fails on a
-  licence, source, or version policy, this is the file to look at.
-
 ## Coding standards
 
 - Code is `#![no_std]`; **never** introduce floating-point arithmetic. Use 1e7
@@ -75,12 +60,15 @@ Two config files at the repository root change how the local gate behaves:
 
 ## What we'd love help with
 
-## Snapshot harness fixture
+See the issue tracker and [`ROADMAP`](https://github.com/refract-protocol) for
+open items. Good first contributions:
 
-The `snapshot_harness` crate loads a ledger fixture from `snapshot_harness/fixtures/`. If the fixture is missing, `cargo test -p snapshot_harness` will report the missing path and point you at `snapshot_harness/fixtures/README.md`, which documents the exact command to regenerate it.
+- Property/fuzz tests for premium and share-price math.
+- Converting registry/oracle `panic!`s to typed errors.
+- Wiring `RefractPool.buy_policy` to call `RefractPolicyRegistry.register_policy`.
+- An `expire_policy` sweep that frees coverage from lapsed policies.
 
-## Pull requests
+## Commit & PR conventions
 
-- Keep changes focused and scoped to the issue being addressed.
-- Include `Closes #<issue_id>` in the PR description.
-- Make sure `cargo test --all` passes before requesting review.
+- Use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `test:`, `docs:`, `refactor:`, `chore:`.
+- Keep PRs focused and reasonably small. Reference the issue they close.

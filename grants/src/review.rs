@@ -245,8 +245,8 @@ impl RefractGrants {
         Ok(())
     }
 
-    /// Waive a declared conflict so the reviewer may be assigned again.
-    /// Governance only.
+    /// Waive a conflict so the reviewer may be assigned again. Reviews that
+    /// were invalidated stay invalid. Governance only.
     pub fn waive_conflict(
         &mut self,
         caller: Address,
@@ -257,6 +257,7 @@ impl RefractGrants {
         let record = self
             .conflicts
             .get_mut(&(grant_id, reviewer))
+            .filter(|c| c.is_active())
             .ok_or(GrantsError::ConflictNotFound)?;
         record.waived = true;
         self.emit(GrantEvent::ConflictOverride {
@@ -268,75 +269,80 @@ impl RefractGrants {
     }
 
     // ---------------------------------------------------------------------
-    // Quorum
+    // Views
     // ---------------------------------------------------------------------
 
-    /// Count approving, valid reviews from eligible reviewers for a grant.
-    ///
-    /// The reviewer set is loaded once and reused for every reviewer in the
-    /// check, so a single quorum evaluation performs one storage read of the
-    /// registry rather than one per reviewer.
-    pub fn approving_review_count(&self, grant_id: GrantId) -> u32 {
-        let reviewers = self.reviewers_snapshot();
-        self.approving_review_count_with(&reviewers, grant_id)
+    /// Registry entry for a reviewer.
+    pub fn reviewer(&self, reviewer: Address) -> Option<ReviewerInfo> {
+        self.reviewers.get(&reviewer).copied()
     }
 
-    /// Quorum check against a pre-loaded reviewer set.
-    fn approving_review_count_with(
-        &self,
-        reviewers: &[(Address, ReviewerInfo)],
-        grant_id: GrantId,
-    ) -> u32 {
-        let mut count = 0u32;
-        for (reviewer, info) in reviewers.iter() {
-            if !info.active {
-                continue;
-            }
-            if !self.is_eligible_with(reviewers, *reviewer, grant_id) {
-                continue;
-            }
-            if let Some(review) = self.reviews.get(&(grant_id, *reviewer)) {
-                if review.valid && review.approve {
-                    count = count.saturating_add(1);
-                }
-            }
-        }
-        count
-    }
-
-    /// Load the reviewer registry once into a local snapshot.
-    fn reviewers_snapshot(&self) -> Vec<(Address, ReviewerInfo)> {
-        self.reviewers
-            .iter()
-            .map(|(addr, info)| (*addr, *info))
+    /// All conflicts recorded on a grant (including waived ones).
+    pub fn conflicts_for_grant(&self, grant_id: GrantId) -> Vec<(Address, ConflictRecord)> {
+        self.conflicts
+            .range((grant_id, Address::MIN)..=(grant_id, Address::MAX))
+            .map(|((_, r), c)| (*r, *c))
             .collect()
     }
 
-    /// Eligibility check that reuses an already-loaded reviewer set.
-    fn is_eligible_with(
-        &self,
-        reviewers: &[(Address, ReviewerInfo)],
-        reviewer: Address,
-        grant_id: GrantId,
-    ) -> bool {
-        let registered = reviewers
-            .iter()
-            .any(|(addr, info)| *addr == reviewer && info.active);
-        if !registered {
-            return false;
-        }
-        if self.assignments.contains(&(grant_id, reviewer)) {
-            // Assigned reviewers are checked for conflicts below.
-        }
-        match self.conflicts.get(&(grant_id, reviewer)) {
-            Some(record) => !record.is_active(),
-            None => true,
-        }
+    /// Whether `reviewer` has an unwaived conflict on `grant_id`.
+    pub fn has_conflict(&self, grant_id: GrantId, reviewer: Address) -> bool {
+        self.conflicts
+            .get(&(grant_id, reviewer))
+            .is_some_and(|c| c.is_active())
     }
 
-    /// Whether a reviewer may act on a grant (registered, active, no active
-    /// conflict).
-    fn require_eligible_reviewer(
+    /// Reviewers currently assigned to a grant.
+    pub fn assigned_reviewers(&self, grant_id: GrantId) -> Vec<Address> {
+        self.assignments
+            .range((grant_id, Address::MIN)..=(grant_id, Address::MAX))
+            .map(|(_, r)| *r)
+            .collect()
+    }
+
+    /// The review `reviewer` submitted for `grant_id`, if any.
+    pub fn review(&self, grant_id: GrantId, reviewer: Address) -> Option<Review> {
+        self.reviews.get(&(grant_id, reviewer)).copied()
+    }
+
+    /// Valid approving reviews from reviewers who are still assigned, active
+    /// and unconflicted.
+    pub fn approval_count(&self, grant_id: GrantId) -> u32 {
+        self.reviews
+            .range((grant_id, Address::MIN)..=(grant_id, Address::MAX))
+            .filter(|((_, r), review)| {
+                review.valid
+                    && review.approve
+                    && self.require_eligible_reviewer(*r, grant_id).is_ok()
+            })
+            .count() as u32
+    }
+
+    /// Whether the configured review quorum is met (always true when the
+    /// quorum is 0).
+    pub fn has_review_quorum(&self, grant_id: GrantId) -> bool {
+        self.approval_count(grant_id) >= self.review_quorum
+    }
+
+    // ---------------------------------------------------------------------
+    // Shared checks
+    // ---------------------------------------------------------------------
+
+    /// The single eligibility check used by every scoring and approval path.
+    pub(crate) fn require_eligible_reviewer(
+        &self,
+        reviewer: Address,
+        grant_id: GrantId,
+    ) -> Result<(), GrantsError> {
+        self.require_unconflicted(reviewer, grant_id)?;
+        if !self.assignments.contains(&(grant_id, reviewer)) {
+            return Err(GrantsError::ReviewerNotAssigned);
+        }
+        Ok(())
+    }
+
+    /// Registered, active, not the grantee, and no unwaived conflict.
+    fn require_unconflicted(
         &self,
         reviewer: Address,
         grant_id: GrantId,
@@ -348,24 +354,19 @@ impl RefractGrants {
         if !info.active {
             return Err(GrantsError::ReviewerInactive);
         }
-        self.require_unconflicted(reviewer, grant_id)
-    }
-
-    /// Reject if the reviewer has an unresolved conflict on the grant.
-    fn require_unconflicted(
-        &self,
-        reviewer: Address,
-        grant_id: GrantId,
-    ) -> Result<(), GrantsError> {
-        if let Some(record) = self.conflicts.get(&(grant_id, reviewer)) {
-            if record.is_active() {
-                return Err(GrantsError::ReviewerConflicted);
-            }
+        let grant = self
+            .grants
+            .get(&grant_id)
+            .ok_or(GrantsError::GrantNotFound)?;
+        if grant.recipient == reviewer {
+            return Err(GrantsError::SelfReview);
+        }
+        if self.has_conflict(grant_id, reviewer) {
+            return Err(GrantsError::ReviewerConflicted);
         }
         Ok(())
     }
 
-    /// Record a conflict, invalidating any existing review.
     fn record_conflict(
         &mut self,
         reviewer: Address,
@@ -374,6 +375,12 @@ impl RefractGrants {
         evidence_hash: Option<[u8; 32]>,
         flagged_by_governance: bool,
     ) -> Result<(), GrantsError> {
+        if !self.grants.contains_key(&grant_id) {
+            return Err(GrantsError::GrantNotFound);
+        }
+        if self.has_conflict(grant_id, reviewer) {
+            return Err(GrantsError::ConflictAlreadyDeclared);
+        }
         let late = self
             .reviews
             .get(&(grant_id, reviewer))
@@ -388,14 +395,23 @@ impl RefractGrants {
                 waived: false,
             },
         );
-        if let Some(review) = self.reviews.get_mut(&(grant_id, reviewer)) {
-            review.valid = false;
-        }
         Ok(())
     }
 
-    /// Remove a reviewer's assignment on a grant.
+    /// Unassign a conflicted reviewer and invalidate their review, if any.
     fn recuse(&mut self, reviewer: Address, grant_id: GrantId) {
-        self.assignments.remove(&(grant_id, reviewer));
+        let was_assigned = self.assignments.remove(&(grant_id, reviewer));
+        let mut invalidated = false;
+        if let Some(review) = self.reviews.get_mut(&(grant_id, reviewer)) {
+            invalidated = review.valid;
+            review.valid = false;
+        }
+        if was_assigned || invalidated {
+            self.emit(GrantEvent::ReviewerRecused {
+                grant_id,
+                reviewer,
+                review_invalidated: invalidated,
+            });
+        }
     }
 }

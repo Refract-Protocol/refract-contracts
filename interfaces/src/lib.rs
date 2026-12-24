@@ -24,19 +24,11 @@ pub mod clients;
 pub mod errors;
 pub mod types;
 
-/// Cross-contract client traits and their argument/return types, re-exported
-/// so callers can name every type used in a trait signature from the crate
-/// root (e.g. `interfaces::TreasuryClient`).
 pub use clients::*;
-/// The single error enum returned by every Refract contract entrypoint, with
-/// stable, documented discriminants.
 pub use errors::RefractError;
 /// Token amounts are denominated in **stroops** (1 token = 10_000_000).
 /// See [`types::Amount`] for the full unit and range contract.
 pub use types::*;
-/// The shared access-control trait implemented by [`impl_access_control!`],
-/// covering admin handover, role grants, pausing, and upgrades.
-pub use access::AccessControlInterface;
 
 /// Expose the shared access-control entrypoints
 /// ([`AccessControlInterface`]) on a contract type, backed by
@@ -69,7 +61,7 @@ macro_rules! impl_access_control {
                 env: soroban_sdk::Env,
                 role: $crate::Role,
                 account: soroban_sdk::Address,
-            ) -> Result<bool, $crate::RefractError> {
+            ) -> bool {
                 $crate::access::has_role(&env, role, &account)
             }
 
@@ -133,89 +125,4 @@ macro_rules! impl_access_control {
             }
         }
     };
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use core::cmp::Ordering;
-    use soroban_sdk::Vec;
-
-    /// Every `RefractError` variant must map to a distinct, stable numeric
-    /// code so callers can identify failures unambiguously.
-    #[test]
-    fn error_codes_are_distinct() {
-        let variants = [
-            RefractError::Unauthorized,
-            RefractError::NotAdmin,
-            RefractError::Paused,
-            RefractError::InvalidAmount,
-            RefractError::InsufficientBalance,
-            RefractError::NotFound,
-            RefractError::AlreadyExists,
-            RefractError::InvalidState,
-            RefractError::InvalidInput,
-            RefractError::Overflow,
-        ];
-
-        let mut seen: Vec<u32> = Vec::new(&soroban_sdk::Env::default());
-        for variant in variants.iter() {
-            let code = variant.code();
-            assert!(!seen.contains(code), "duplicate error code {code}");
-            seen.push_back(code);
-        }
-    }
-
-    #[test]
-    fn version_compare_equal() {
-        let a = Version { major: 1, minor: 2, patch: 3 };
-        let b = Version { major: 1, minor: 2, patch: 3 };
-        assert_eq!(a.compare(&b), Ordering::Equal);
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn version_compare_greater() {
-        let a = Version { major: 2, minor: 0, patch: 0 };
-        let b = Version { major: 1, minor: 9, patch: 9 };
-        assert_eq!(a.compare(&b), Ordering::Greater);
-        assert!(a > b);
-
-        let c = Version { major: 1, minor: 3, patch: 0 };
-        let d = Version { major: 1, minor: 2, patch: 9 };
-        assert_eq!(c.compare(&d), Ordering::Greater);
-
-        let e = Version { major: 1, minor: 2, patch: 4 };
-        let f = Version { major: 1, minor: 2, patch: 3 };
-        assert_eq!(e.compare(&f), Ordering::Greater);
-    }
-
-    #[test]
-    fn version_compare_lesser() {
-        let a = Version { major: 1, minor: 0, patch: 0 };
-        let b = Version { major: 2, minor: 0, patch: 0 };
-        assert_eq!(a.compare(&b), Ordering::Less);
-        assert!(a < b);
-
-        let c = Version { major: 1, minor: 1, patch: 0 };
-        let d = Version { major: 1, minor: 2, patch: 0 };
-        assert_eq!(c.compare(&d), Ordering::Less);
-
-        let e = Version { major: 1, minor: 2, patch: 2 };
-        let f = Version { major: 1, minor: 2, patch: 3 };
-        assert_eq!(e.compare(&f), Ordering::Less);
-    }
-
-    // Compile-time check that every public type used by trait signatures is
-    // reachable from the crate root.
-    #[allow(unused_imports)]
-    use crate::{
-        AccessControlInterface, RefractError, Role,
-    };
-
-    #[test]
-    fn root_reexports_are_reachable() {
-        // Referencing the imports above is enough to lock the surface in place.
-        let _ = core::any::type_name::<Role>();
-        let _ = core::any::type_name::<RefractError>();
-    }
 }

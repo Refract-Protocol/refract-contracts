@@ -140,8 +140,6 @@ pub enum PayoutError {
     ReclaimTooEarly,
     /// The new recipient equals the current one.
     SameRecipient,
-    /// The payout amount must be strictly positive.
-    ZeroAmount,
 }
 
 /// Persistent storage keys used by the ledger. The shared `Payout` prefix is
@@ -206,49 +204,40 @@ fn classify_contract_code(code: u32) -> TransferOutcome {
 /// Pays `amount` of `token` from the current contract to `recipient`.
 ///
 /// On success nothing is stored. On failure a [`PayoutRecord`] is written in
-/// status [`PayoutStatus::Failed`], the amount is added to the per-token
-/// liability, and a `payout_failed` event is emitted.
-///
-/// A zero (or negative) amount is rejected with [`PayoutError::ZeroAmount`]
-/// before any transfer is attempted, so meaningless payouts never reach the
-/// ledger.
+/// `Failed` status, `amount` is added to the token's liability, and a
+/// `payout_failed` event is emitted. The caller must already have removed
+/// `amount` from whatever "available" balance it tracks, because the funds
+/// stay in the contract as a liability.
 pub fn pay(
     env: &Env,
     token: &Address,
     recipient: &Address,
     amount: i128,
     context: u64,
-) -> Result<PayoutResult, PayoutError> {
-    if amount <= 0 {
-        return Err(PayoutError::ZeroAmount);
-    }
-    let outcome = try_transfer(env, token, &env.current_contract_address(), recipient, amount);
+) -> PayoutResult {
+    let outcome = try_transfer(
+        env,
+        token,
+        &env.current_contract_address(),
+        recipient,
+        amount,
+    );
     if outcome == TransferOutcome::Success {
-        return Ok(PayoutResult {
+        return PayoutResult {
             outcome,
             payout_id: None,
-        });
+        };
     }
-    let id = record_failure(env, token, recipient, amount, outcome, context);
-    Ok(PayoutResult {
-        outcome,
-        payout_id: Some(id),
-    })
-}
 
-fn record_failure(
-    env: &Env,
-    token: &Address,
-    recipient: &Address,
-    amount: i128,
-    outcome: TransferOutcome,
-    context: u64,
-) -> u64 {
     let id: u64 = env
         .storage()
         .persistent()
         .get(&PayoutKey::PayoutNextId)
         .unwrap_or(0);
+    env.storage()
+        .persistent()
+        .set(&PayoutKey::PayoutNextId, &(id + 1));
+
     let now = env.ledger().timestamp();
     let record = PayoutRecord {
         id,
@@ -262,48 +251,32 @@ fn record_failure(
         last_attempt_at: now,
         context,
     };
-    let key = PayoutKey::PayoutRecord(id);
-    env.storage().persistent().set(&key, &record);
-    env.storage()
-        .persistent()
-        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
-    env.storage()
-        .persistent()
-        .set(&PayoutKey::PayoutNextId, &(id + 1));
-    let liability_key = PayoutKey::PayoutLiability(token.clone());
-    let liability: i128 = env
-        .storage()
-        .persistent()
-        .get(&liability_key)
-        .unwrap_or(0);
-    env.storage()
-        .persistent()
-        .set(&liability_key, &(liability + amount));
-    env.storage()
-        .persistent()
-        .extend_ttl(&liability_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    write_record(env, &record);
+    add_liability(env, token, amount);
+
     env.events().publish(
-        (symbol_short!("payout_failed"), token.clone()),
-        (id, recipient.clone(), amount, outcome as u32),
+        (symbol_short!("pay_fail"), id),
+        (recipient.clone(), amount, outcome),
     );
-    id
+
+    PayoutResult {
+        outcome,
+        payout_id: Some(id),
+    }
 }
 
 /// Re-attempts a failed payout to its current recipient.
 ///
-/// On success the record moves to [`PayoutStatus::Paid`] and the amount is
-/// removed from the per-token liability. On failure the attempt counter and
-/// `last_attempt_at` are updated and the new reason is stored.
-pub fn retry(env: &Env, id: u64) -> Result<PayoutResult, PayoutError> {
-    let key = PayoutKey::PayoutRecord(id);
-    let mut record: PayoutRecord = env
-        .storage()
-        .persistent()
-        .get(&key)
-        .ok_or(PayoutError::NotFound)?;
+/// Returns `Ok(Success)` and marks the record `Paid` if the transfer goes
+/// through. If it fails again the record stays `Failed` with the new reason
+/// and an incremented attempt count, and the outcome is returned as `Ok` so
+/// the host contract's state update is kept.
+pub fn retry(env: &Env, id: u64) -> Result<TransferOutcome, PayoutError> {
+    let mut record = get(env, id).ok_or(PayoutError::NotFound)?;
     if record.status != PayoutStatus::Failed {
         return Err(PayoutError::NotFailed);
     }
+
     let outcome = try_transfer(
         env,
         &record.token,
@@ -311,132 +284,150 @@ pub fn retry(env: &Env, id: u64) -> Result<PayoutResult, PayoutError> {
         &record.recipient,
         record.amount,
     );
-    record.attempts += 1;
+    record.attempts = record.attempts.saturating_add(1);
     record.last_attempt_at = env.ledger().timestamp();
+
     if outcome == TransferOutcome::Success {
         record.status = PayoutStatus::Paid;
-        env.storage().persistent().set(&key, &record);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
-        let liability_key = PayoutKey::PayoutLiability(record.token.clone());
-        let liability: i128 = env
-            .storage()
-            .persistent()
-            .get(&liability_key)
-            .unwrap_or(0);
-        env.storage()
-            .persistent()
-            .set(&liability_key, &(liability - record.amount));
-        return Ok(PayoutResult {
-            outcome,
-            payout_id: Some(id),
-        });
+        write_record(env, &record);
+        sub_liability(env, &record.token, record.amount);
+        env.events().publish(
+            (symbol_short!("pay_ok"), id),
+            (record.recipient, record.amount),
+        );
+    } else {
+        record.reason = outcome;
+        write_record(env, &record);
+        env.events().publish(
+            (symbol_short!("pay_fail"), id),
+            (record.recipient, record.amount, outcome),
+        );
     }
-    record.reason = outcome;
-    env.storage().persistent().set(&key, &record);
-    env.storage()
-        .persistent()
-        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
-    Ok(PayoutResult {
-        outcome,
-        payout_id: Some(id),
-    })
+    Ok(outcome)
 }
 
-/// Redirects a failed payout to a new recipient. The transfer is not
-/// attempted here; call [`retry`] afterwards.
+/// Redirects a failed payout to `new_recipient`. Does not attempt a transfer;
+/// call [`retry`] afterwards. Emits `payout_redirect` with the old and new
+/// addresses.
 pub fn update_recipient(
     env: &Env,
     id: u64,
     new_recipient: &Address,
-) -> Result<(), PayoutError> {
-    let key = PayoutKey::PayoutRecord(id);
-    let mut record: PayoutRecord = env
-        .storage()
-        .persistent()
-        .get(&key)
-        .ok_or(PayoutError::NotFound)?;
+) -> Result<PayoutRecord, PayoutError> {
+    let mut record = get(env, id).ok_or(PayoutError::NotFound)?;
     if record.status != PayoutStatus::Failed {
         return Err(PayoutError::NotFailed);
     }
     if &record.recipient == new_recipient {
         return Err(PayoutError::SameRecipient);
     }
+    let old = record.recipient.clone();
     record.recipient = new_recipient.clone();
-    env.storage().persistent().set(&key, &record);
-    env.storage()
-        .persistent()
-        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
-    Ok(())
+    write_record(env, &record);
+    env.events().publish(
+        (symbol_short!("pay_redir"), id),
+        (old, new_recipient.clone()),
+    );
+    Ok(record)
 }
 
-/// Releases the liability of a failed payout once [`RECLAIM_TIMEOUT_SECS`]
-/// have elapsed since its first failure.
-pub fn reclaim(env: &Env, id: u64) -> Result<(), PayoutError> {
-    let key = PayoutKey::PayoutRecord(id);
-    let mut record: PayoutRecord = env
-        .storage()
-        .persistent()
-        .get(&key)
-        .ok_or(PayoutError::NotFound)?;
+/// Marks a failed payout `Reclaimed` and releases its liability once
+/// [`RECLAIM_TIMEOUT_SECS`] have passed since the first failure. Moves no
+/// funds: the host contract decides where the released amount goes.
+pub fn reclaim(env: &Env, id: u64) -> Result<PayoutRecord, PayoutError> {
+    let mut record = get(env, id).ok_or(PayoutError::NotFound)?;
     if record.status != PayoutStatus::Failed {
         return Err(PayoutError::NotFailed);
     }
     let now = env.ledger().timestamp();
-    if now < record.first_failed_at + RECLAIM_TIMEOUT_SECS {
+    if now < record.first_failed_at.saturating_add(RECLAIM_TIMEOUT_SECS) {
         return Err(PayoutError::ReclaimTooEarly);
     }
     record.status = PayoutStatus::Reclaimed;
-    env.storage().persistent().set(&key, &record);
-    env.storage()
-        .persistent()
-        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
-    let liability_key = PayoutKey::PayoutLiability(record.token.clone());
-    let liability: i128 = env
-        .storage()
-        .persistent()
-        .get(&liability_key)
-        .unwrap_or(0);
-    env.storage()
-        .persistent()
-        .set(&liability_key, &(liability - record.amount));
-    Ok(())
+    write_record(env, &record);
+    sub_liability(env, &record.token, record.amount);
+    env.events().publish(
+        (symbol_short!("pay_recl"), id),
+        (record.recipient.clone(), record.amount),
+    );
+    Ok(record)
 }
 
-/// Returns up to `limit` (capped at [`MAX_LIST_LIMIT`]) failed payout records.
-pub fn list_failed(env: &Env, limit: u32) -> Vec<PayoutRecord> {
-    let cap = if limit > MAX_LIST_LIMIT {
-        MAX_LIST_LIMIT
-    } else {
-        limit
-    };
-    let next: u64 = env
-        .storage()
+/// Fetches a payout record.
+pub fn get(env: &Env, id: u64) -> Option<PayoutRecord> {
+    env.storage().persistent().get(&PayoutKey::PayoutRecord(id))
+}
+
+/// Number of payout records ever created (the next id).
+pub fn count(env: &Env) -> u64 {
+    env.storage()
         .persistent()
         .get(&PayoutKey::PayoutNextId)
-        .unwrap_or(0);
-    let mut out = Vec::new(env);
-    let mut i: u64 = 0;
-    while i < next && out.len() < cap {
-        if let Some(record) = env
-            .storage()
-            .persistent()
-            .get::<_, PayoutRecord>(&PayoutKey::PayoutRecord(i))
-        {
-            if record.status == PayoutStatus::Failed {
-                out.push_back(record);
-            }
-        }
-        i += 1;
-    }
-    out
+        .unwrap_or(0)
 }
 
-/// Returns the total failed-payout liability for `token`.
+/// Outstanding failed-payout liability for `token`.
 pub fn liability(env: &Env, token: &Address) -> i128 {
     env.storage()
         .persistent()
         .get(&PayoutKey::PayoutLiability(token.clone()))
         .unwrap_or(0)
+}
+
+/// Returns up to `limit` (capped at [`MAX_LIST_LIMIT`]) records still in
+/// `Failed` status, scanning ids from `start_id`. Bounded per call, so it is
+/// safe however many records exist; page by passing the last id + 1.
+pub fn list_failed(env: &Env, start_id: u64, limit: u32) -> Vec<PayoutRecord> {
+    let limit = limit.min(MAX_LIST_LIMIT);
+    let end = count(env);
+    let mut out = Vec::new(env);
+    let mut id = start_id;
+    // Scan at most `limit * 4` ids so one call stays bounded even when most
+    // records in range are already resolved.
+    let mut budget = (limit as u64).saturating_mul(4);
+    while id < end && out.len() < limit && budget > 0 {
+        if let Some(record) = get(env, id) {
+            if record.status == PayoutStatus::Failed {
+                out.push_back(record);
+            }
+        }
+        id += 1;
+        budget -= 1;
+    }
+    out
+}
+
+fn write_record(env: &Env, record: &PayoutRecord) {
+    let key = PayoutKey::PayoutRecord(record.id);
+    env.storage().persistent().set(&key, record);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn add_liability(env: &Env, token: &Address, amount: i128) {
+    let key = PayoutKey::PayoutLiability(token.clone());
+    let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+    env.storage()
+        .persistent()
+        .set(&key, &current.saturating_add(amount));
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn sub_liability(env: &Env, token: &Address, amount: i128) {
+    let key = PayoutKey::PayoutLiability(token.clone());
+    let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+    let next = current.saturating_sub(amount).max(0);
+    env.storage().persistent().set(&key, &next);
+}
+
+/// Event topic used by host contracts when a payout succeeds on the first
+/// attempt, so indexers see one standard name across all four contracts.
+pub fn emit_paid(env: &Env, recipient: &Address, amount: i128, context: u64) {
+    env.events().publish(
+        (symbol_short!("paid"), context),
+        (recipient.clone(), amount),
+    );
 }

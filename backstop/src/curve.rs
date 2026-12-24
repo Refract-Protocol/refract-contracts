@@ -8,7 +8,7 @@
 //! The slopes are never negative, so the multiplier never decreases as
 //! utilization rises.
 
-use soroban_sdk::{contracttype, symbol_short, Env, Symbol};
+use soroban_sdk::contracttype;
 
 /// Fixed-point scale for multipliers. `ONE` means a multiplier of 1.0.
 pub const ONE: i128 = 10_000_000;
@@ -19,29 +19,6 @@ pub const MAX_UTILIZATION_BPS: i128 = 10_000;
 /// Largest multiplier a curve may use, 10.0x. Keeps a misconfigured curve
 /// from routing more than ten times the configured premium share.
 pub const MAX_MULTIPLIER: i128 = 10 * ONE;
-
-/// Topic for a rejected curve update event.
-pub const CURVE_REJECTED_TOPIC: Symbol = symbol_short!("curve_rej");
-
-/// Structured reason a curve update was rejected.
-#[contracttype]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CurveRejectionReason {
-    /// `kink_bps` is outside `[0, MAX_UTILIZATION_BPS]`.
-    KinkOutOfBounds,
-    /// `slope_low` is outside `[0, ONE]`.
-    SlopeLowOutOfBounds,
-    /// `slope_high` is outside `[0, ONE]`.
-    SlopeHighOutOfBounds,
-    /// `base` is negative.
-    BaseNegative,
-    /// `min_multiplier` is outside `[0, MAX_MULTIPLIER]`.
-    MinMultiplierOutOfBounds,
-    /// `max_multiplier` is outside `[0, MAX_MULTIPLIER]`.
-    MaxMultiplierOutOfBounds,
-    /// `min_multiplier` is greater than `max_multiplier`.
-    MinExceedsMax,
-}
 
 /// Governance-set parameters for the premium curve.
 #[contracttype]
@@ -77,42 +54,13 @@ impl PremiumCurve {
 
     /// Whether the parameters are inside the hard bounds.
     pub fn is_valid(&self) -> bool {
-        self.rejection_reason().is_none()
-    }
-
-    /// Returns the first reason the parameters are invalid, if any.
-    pub fn rejection_reason(&self) -> Option<CurveRejectionReason> {
-        if !(0..=MAX_UTILIZATION_BPS).contains(&self.kink_bps) {
-            return Some(CurveRejectionReason::KinkOutOfBounds);
-        }
-        if !(0..=ONE).contains(&self.slope_low) {
-            return Some(CurveRejectionReason::SlopeLowOutOfBounds);
-        }
-        if !(0..=ONE).contains(&self.slope_high) {
-            return Some(CurveRejectionReason::SlopeHighOutOfBounds);
-        }
-        if self.base < 0 {
-            return Some(CurveRejectionReason::BaseNegative);
-        }
-        if !(0..=MAX_MULTIPLIER).contains(&self.min_multiplier) {
-            return Some(CurveRejectionReason::MinMultiplierOutOfBounds);
-        }
-        if !(0..=MAX_MULTIPLIER).contains(&self.max_multiplier) {
-            return Some(CurveRejectionReason::MaxMultiplierOutOfBounds);
-        }
-        if self.min_multiplier > self.max_multiplier {
-            return Some(CurveRejectionReason::MinExceedsMax);
-        }
-        None
-    }
-
-    /// Emits a structured rejection event if the parameters are invalid.
-    /// Returns the rejection reason, or `None` when the curve is valid.
-    pub fn emit_rejection_if_invalid(&self, env: &Env) -> Option<CurveRejectionReason> {
-        let reason = self.rejection_reason()?;
-        env.events()
-            .publish((CURVE_REJECTED_TOPIC,), (reason, self.clone()));
-        Some(reason)
+        (0..=MAX_UTILIZATION_BPS).contains(&self.kink_bps)
+            && (0..=ONE).contains(&self.slope_low)
+            && (0..=ONE).contains(&self.slope_high)
+            && self.base >= 0
+            && (0..=MAX_MULTIPLIER).contains(&self.min_multiplier)
+            && (0..=MAX_MULTIPLIER).contains(&self.max_multiplier)
+            && self.min_multiplier <= self.max_multiplier
     }
 
     /// Premium multiplier at `utilization_bps`, in 1e7 fixed point. Utilization
@@ -160,8 +108,6 @@ pub fn utilization_bps(exposure: i128, total_capital: i128) -> i128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::Events;
-    use soroban_sdk::{vec, IntoVal, TryFromVal};
 
     fn sample() -> PremiumCurve {
         PremiumCurve {
@@ -231,63 +177,6 @@ mod tests {
         let mut curve = sample();
         curve.max_multiplier = MAX_MULTIPLIER + 1;
         assert!(!curve.is_valid());
-    }
-
-    #[test]
-    fn emits_rejection_event_with_reason() {
-        let env = Env::default();
-        let mut curve = sample();
-        curve.slope_low = -1;
-
-        let reason = curve.emit_rejection_if_invalid(&env);
-        assert_eq!(reason, Some(CurveRejectionReason::SlopeLowOutOfBounds));
-
-        let events = env.events().all();
-        assert_eq!(events.len(), 1);
-        let event = events.get(0).unwrap();
-        assert_eq!(
-            event.1,
-            vec![&env, CURVE_REJECTED_TOPIC.into_val(&env)]
-        );
-        let expected_data: soroban_sdk::Val =
-            (CurveRejectionReason::SlopeLowOutOfBounds, curve.clone()).into_val(&env);
-        assert_eq!(event.2, expected_data);
-    }
-
-    #[test]
-    fn emits_rejection_event_for_every_branch() {
-        let cases = [
-            (CurveRejectionReason::KinkOutOfBounds, |c: &mut PremiumCurve| {
-                c.kink_bps = MAX_UTILIZATION_BPS + 1;
-            }),
-            (CurveRejectionReason::SlopeLowOutOfBounds, |c: &mut PremiumCurve| {
-                c.slope_low = -1;
-            }),
-            (CurveRejectionReason::SlopeHighOutOfBounds, |c: &mut PremiumCurve| {
-                c.slope_high = ONE + 1;
-            }),
-            (CurveRejectionReason::BaseNegative, |c: &mut PremiumCurve| {
-                c.base = -1;
-            }),
-            (CurveRejectionReason::MinMultiplierOutOfBounds, |c: &mut PremiumCurve| {
-                c.min_multiplier = -1;
-            }),
-            (CurveRejectionReason::MaxMultiplierOutOfBounds, |c: &mut PremiumCurve| {
-                c.max_multiplier = MAX_MULTIPLIER + 1;
-            }),
-            (CurveRejectionReason::MinExceedsMax, |c: &mut PremiumCurve| {
-                c.min_multiplier = 2 * ONE;
-                c.max_multiplier = ONE;
-            }),
-        ];
-
-        for (expected, mutate) in cases {
-            let env = Env::default();
-            let mut curve = sample();
-            mutate(&mut curve);
-            assert_eq!(curve.emit_rejection_if_invalid(&env), Some(expected));
-            assert_eq!(env.events().all().len(), 1);
-        }
     }
 
     #[test]

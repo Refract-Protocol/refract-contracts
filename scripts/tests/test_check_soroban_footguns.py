@@ -4,6 +4,8 @@ Verifies that the scanner exits non-zero when findings are present and exits
 zero on a clean file.
 """
 
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -69,6 +71,47 @@ class ScanFileTest(unittest.TestCase):
         finally:
             os.unlink(path)
         self.assertEqual(violations, [], "test files must be excluded from scanning")
+
+
+class ScanFileOrReportErrorTest(unittest.TestCase):
+    """#744: a parse failure must name the path on stderr, not abort the scan."""
+
+    def test_malformed_file_reports_path_on_stderr_and_returns_none(self):
+        with tempfile.NamedTemporaryFile(suffix=".rs", mode="wb", delete=False) as f:
+            # Invalid UTF-8 byte sequence: scan_file()'s default-encoding
+            # open() must raise UnicodeDecodeError on this.
+            f.write(b"\xff\xfe not valid utf-8 \x80\x81")
+            path = f.name
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                result = csg.scan_file_or_report_error(path)
+        finally:
+            os.unlink(path)
+        self.assertIsNone(result)
+        self.assertIn(path, err.getvalue())
+
+    def test_missing_file_reports_path_on_stderr_and_returns_none(self):
+        missing_path = os.path.join(tempfile.gettempdir(), "does-not-exist-footgun-fixture.rs")
+        self.assertFalse(os.path.exists(missing_path))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result = csg.scan_file_or_report_error(missing_path)
+        self.assertIsNone(result)
+        self.assertIn(missing_path, err.getvalue())
+
+    def test_clean_file_still_returns_violations_list_unchanged(self):
+        with tempfile.NamedTemporaryFile(suffix=".rs", mode="w", delete=False) as f:
+            f.write(CLEAN_SOURCE)
+            path = f.name
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                result = csg.scan_file_or_report_error(path)
+        finally:
+            os.unlink(path)
+        self.assertEqual(result, [])
+        self.assertEqual(err.getvalue(), "")
 
 
 class MainExitCodeTest(unittest.TestCase):

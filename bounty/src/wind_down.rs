@@ -27,15 +27,6 @@ pub enum WindDownError {
     DeadlineNotReached,
 }
 
-/// An escrow movement emitted so indexers can observe refunds and awards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EscrowEvent {
-    /// The recipient of the escrow movement.
-    pub recipient: u64,
-    /// The amount moved, in integer units.
-    pub amount: i128,
-}
-
 /// A bounty program's state and its governance authority.
 #[derive(Debug, Clone, Copy)]
 pub struct Program {
@@ -106,27 +97,6 @@ impl Program {
         }
     }
 
-    /// Closes the program once the deadline has passed and sweeps any residual
-    /// escrow balance back to the funder. Returns the refund event when the
-    /// residual is non-zero so indexers observe the movement.
-    pub fn close_and_sweep(
-        &mut self,
-        caller: u64,
-        now: u64,
-        escrow: i128,
-        funder: u64,
-    ) -> Result<Option<EscrowEvent>, WindDownError> {
-        let residual = self.close(caller, now, escrow)?;
-        if residual > 0 {
-            Ok(Some(EscrowEvent {
-                recipient: funder,
-                amount: residual,
-            }))
-        } else {
-            Ok(None)
-        }
-    }
-
     fn require_governance(&self, caller: u64) -> Result<(), WindDownError> {
         if caller != self.governance {
             return Err(WindDownError::Unauthorized);
@@ -141,7 +111,6 @@ mod tests {
 
     const GOVERNANCE: u64 = 1;
     const OTHER: u64 = 2;
-    const FUNDER: u64 = 3;
 
     #[test]
     fn winding_down_stops_submissions_and_funding_but_not_awards_before_the_deadline() {
@@ -164,34 +133,6 @@ mod tests {
         assert_eq!(program.close(GOVERNANCE, 150, 1_000), Ok(1_000));
         assert_eq!(program.state(), ProgramState::Closed);
         assert!(!program.accepts_awards(0));
-    }
-
-    #[test]
-    fn close_and_sweep_returns_residual_escrow_to_funder() {
-        let mut program = Program::new(GOVERNANCE);
-        program.start_wind_down(GOVERNANCE, 100, 50).unwrap();
-        let event = program
-            .close_and_sweep(GOVERNANCE, 150, 250, FUNDER)
-            .unwrap();
-        assert_eq!(
-            event,
-            Some(EscrowEvent {
-                recipient: FUNDER,
-                amount: 250,
-            })
-        );
-        assert_eq!(program.state(), ProgramState::Closed);
-    }
-
-    #[test]
-    fn close_and_sweep_emits_no_event_when_escrow_is_empty() {
-        let mut program = Program::new(GOVERNANCE);
-        program.start_wind_down(GOVERNANCE, 100, 50).unwrap();
-        let event = program
-            .close_and_sweep(GOVERNANCE, 150, 0, FUNDER)
-            .unwrap();
-        assert_eq!(event, None);
-        assert_eq!(program.state(), ProgramState::Closed);
     }
 
     #[test]

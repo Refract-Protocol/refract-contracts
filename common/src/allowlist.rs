@@ -29,7 +29,7 @@
 
 #![allow(clippy::enum_variant_names)]
 
-use soroban_sdk::{contracttype, symbol_short, Address, Env, Vec};
+use soroban_sdk::{contracttype, symbol_short, Address, Env};
 
 /// How long (in ledgers) before a screened-address entry is treated as about
 /// to expire (~30 days at 5s/ledger).
@@ -154,80 +154,6 @@ pub fn require_allowed(env: &Env, recipient: &Address) -> Result<(), AllowlistEr
     .map_err(|_| AllowlistError::NotAllowed)
 }
 
-// ── Cached batch lookup ───────────────────────────────────────────────────────
-
-/// A snapshot of the allowlist built once and reused across many membership
-/// checks (e.g. validating a batch of payout recipients).
-///
-/// Building the snapshot reads each address's status once; subsequent
-/// [`AllowlistCache::is_allowed`] / [`AllowlistCache::require_allowed`] calls
-/// are O(1) and do not touch storage or rebuild the list.
-///
-/// Duplicate entries are tolerated: the last status recorded for an address
-/// wins, matching the storage semantics of [`allow`] / [`block`].
-#[derive(Clone)]
-pub struct AllowlistCache {
-    allowed: Vec<Address>,
-    blocked: Vec<Address>,
-}
-
-impl AllowlistCache {
-    /// Build a cache from an explicit list of addresses, reading each
-    /// address's current status from storage exactly once.
-    pub fn from_addresses(env: &Env, addresses: &Vec<Address>) -> Self {
-        let mut allowed = Vec::new(env);
-        let mut blocked = Vec::new(env);
-        for addr in addresses.iter() {
-            match status(env, &addr) {
-                Some(ScreeningStatus::Allowed) => {
-                    if !Self::contains(&allowed, &addr) {
-                        allowed.push_back(addr);
-                    }
-                }
-                Some(ScreeningStatus::Blocked) => {
-                    if !Self::contains(&blocked, &addr) {
-                        blocked.push_back(addr);
-                    }
-                }
-                None => {}
-            }
-        }
-        Self { allowed, blocked }
-    }
-
-    /// Build an empty cache (no addresses are allowed).
-    pub fn empty(env: &Env) -> Self {
-        Self {
-            allowed: Vec::new(env),
-            blocked: Vec::new(env),
-        }
-    }
-
-    fn contains(list: &Vec<Address>, addr: &Address) -> bool {
-        for item in list.iter() {
-            if &item == addr {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Return `true` iff `recipient` is `Allowed` in this snapshot.
-    pub fn is_allowed(&self, recipient: &Address) -> bool {
-        Self::contains(&self.allowed, recipient)
-    }
-
-    /// Fail with [`AllowlistError::NotAllowed`] if `recipient` is not `Allowed`
-    /// in this snapshot.
-    pub fn require_allowed(&self, recipient: &Address) -> Result<(), AllowlistError> {
-        if self.is_allowed(recipient) {
-            Ok(())
-        } else {
-            Err(AllowlistError::NotAllowed)
-        }
-    }
-}
-
 // ── TTL helper ────────────────────────────────────────────────────────────────
 
 /// Extend the TTL of an allowlist entry if it is approaching expiry.
@@ -316,46 +242,20 @@ mod tests {
     }
 
     #[test]
-    fn cache_matches_direct_checks() {
-        let env = Env::default();
-        let a = Address::generate(&env);
-        let b = Address::generate(&env);
-        let c = Address::generate(&env);
-        allow(&env, &a);
-        block(&env, &b);
-        // c is unlisted
-
-        let mut addrs = Vec::new(&env);
-        addrs.push_back(a.clone());
-        addrs.push_back(b.clone());
-        addrs.push_back(c.clone());
-        // duplicate entry should not change the result
-        addrs.push_back(a.clone());
-
-        let cache = AllowlistCache::from_addresses(&env, &addrs);
-        assert_eq!(cache.is_allowed(&a), is_allowed(&env, &a));
-        assert_eq!(cache.is_allowed(&b), is_allowed(&env, &b));
-        assert_eq!(cache.is_allowed(&c), is_allowed(&env, &c));
-        assert_eq!(cache.require_allowed(&a), Ok(()));
-        assert_eq!(
-            cache.require_allowed(&b),
-            Err(AllowlistError::NotAllowed)
-        );
-        assert_eq!(
-            cache.require_allowed(&c),
-            Err(AllowlistError::NotAllowed)
-        );
+    fn present_address_resolves_correctly() {
+        let (env, addr) = setup();
+        allow(&env, &addr);
+        assert!(is_allowed(&env, &addr));
+        assert_eq!(require_allowed(&env, &addr), Ok(()));
     }
 
     #[test]
-    fn empty_cache_rejects_everything() {
-        let env = Env::default();
-        let a = Address::generate(&env);
-        allow(&env, &a);
-        let cache = AllowlistCache::empty(&env);
-        assert!(!cache.is_allowed(&a));
+    fn absent_address_resolves_correctly() {
+        let (env, addr) = setup();
+        // addr was never listed — must behave as NotAllowed
+        assert!(!is_allowed(&env, &addr));
         assert_eq!(
-            cache.require_allowed(&a),
+            require_allowed(&env, &addr),
             Err(AllowlistError::NotAllowed)
         );
     }

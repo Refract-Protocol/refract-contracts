@@ -88,19 +88,6 @@ impl Rubric {
         Ok(totals)
     }
 
-    /// Compute the full score vector for a round in a single pass.
-    ///
-    /// Each reviewer's scores for each application are evaluated once, reusing
-    /// the rubric's weighted criteria across the whole round. The resulting
-    /// vector is keyed by application id and can be passed to [`shortlist`]
-    /// without recomputing any reviewer totals.
-    pub fn score_round(
-        &self,
-        reviewers: &BTreeMap<ApplicationId, BTreeMap<CriterionId, u32>>,
-    ) -> Result<BTreeMap<ApplicationId, u32>, ScoringError> {
-        self.totals(reviewers)
-    }
-
     fn weighted_criteria(&self) -> Vec<(CriterionId, u32)> {
         self.weights
             .iter()
@@ -192,23 +179,6 @@ mod tests {
     #[test]
     fn the_shortlist_ranks_by_total_with_ties_by_lower_id() {
         let totals = BTreeMap::from([(10, 500), (11, 900), (12, 900), (13, 100)]);
-        assert_eq!(shortlist(&totals, 3), vec![11, 12, 10]);
-        assert_eq!(shortlist(&totals, 10), vec![11, 12, 10, 13]);
-    }
-
-    #[test]
-    fn score_round_matches_per_application_totals_and_ranks_once() {
-        let rubric = rubric();
-        let round = BTreeMap::from([
-            (10, scores(5_000, 5_000)),
-            (11, scores(10_000, 0)),
-            (12, scores(10_000, 0)),
-            (13, scores(0, 0)),
-        ]);
-        let totals = rubric.score_round(&round).unwrap();
-        for (id, reviewer_scores) in &round {
-            assert_eq!(totals.get(id), Some(&rubric.total(reviewer_scores).unwrap()));
-        }
         assert_eq!(shortlist(&totals, 3), vec![11, 12, 10]);
         assert_eq!(shortlist(&totals, 10), vec![11, 12, 10, 13]);
     }

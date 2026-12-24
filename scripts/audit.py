@@ -37,10 +37,10 @@ that an infrastructure flake doesn't look like an advisory.
 import datetime
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -52,21 +52,36 @@ FAILING_SCOPES = ("runtime", "build")
 REQUIRED_FIELDS = ("id", "crate", "justification", "expires")
 MAX_ACCEPTANCE_DAYS = 90
 GOVERNANCE_CRATES = ("backstop", "bounty", "grants", "treasury")
-ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 class ToolingError(Exception):
     pass
 
 
-def strip_ansi(text):
-    """Remove ANSI colour/escape sequences so output is plain text."""
-    return ANSI_ESCAPE.sub("", text)
-
-
 def gh(level, msg):
     """Print a GitHub Actions annotation (shown as plain text elsewhere)."""
     print(f"::{level}::{msg}" if os.environ.get("GITHUB_ACTIONS") else f"{level.upper()}: {msg}")
+
+
+def timed(name, timings, fn, *args, **kwargs):
+    """Run `fn`, record its wall-clock duration in `timings` under `name`, and
+    return its result (or re-raise, still recording how long it ran for)."""
+    start = time.perf_counter()
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        timings.append((name, time.perf_counter() - start))
+
+
+def print_timing_summary(timings):
+    """Print one line per check, slowest first. Purely additive: callers must
+    not rely on this for findings, only for attributing wall-clock time."""
+    if not timings:
+        return
+    print()
+    print("### Check timings")
+    for name, duration in sorted(timings, key=lambda t: t[1], reverse=True):
+        print(f"{name}: {duration:.3f}s")
 
 
 def run(cmd):
@@ -199,4 +214,117 @@ def findings(report, scope):
         rows.append(
             {
                 "kind": kind,
-                # Yank
+                # Yanked crates have no advisory, so there's nothing to link.
+                "id": adv["id"] if adv else "(no advisory)",
+                "title": adv["title"] if adv else f"{pkg['name']} {pkg['version']} is {kind}",
+                "url": f"https://rustsec.org/advisories/{adv['id']}" if adv else "",
+                "crate": pkg["name"],
+                "version": pkg["version"],
+                "scope": scope(pkg["name"], pkg["version"]),
+            }
+        )
+    return rows
+
+
+def main():
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    timings = []
+
+    def finish(code):
+        print_timing_summary(timings)
+        return code
+
+    try:
+        active, policy_errors = timed("load_policy", timings, load_policy, today)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        gh("error", f"cannot read audit.toml: {e}")
+        return finish(1)
+    policy_errors.extend(timed("validate_deny_policy", timings, validate_deny_policy))
+    try:
+        scope = timed("classify", timings, classify)
+        report = timed("cargo_audit", timings, cargo_audit)
+    except ToolingError as e:
+        gh("error", f"tooling failure, advisory status unknown: {e}")
+        return finish(2)
+
+    rows = findings(report, scope)
+    matched = set()
+    fail = bool(policy_errors)
+    for msg in policy_errors:
+        gh("error", msg)
+
+    for r in rows:
+        acc = active.get(r["id"])
+        label = f"{r['id']} in {r['crate']} {r['version']} [{r['scope']}]: {r['title']}"
+        if acc:
+            matched.add(r["id"])
+            r["status"] = f"accepted until {acc['expires']}"
+            gh("notice", f"{label} (accepted until {acc['expires']}: {acc['justification']})")
+        elif r["kind"] == "vulnerability" and r["scope"] in FAILING_SCOPES:
+            r["status"] = "FAIL"
+            fail = True
+            gh("error", label)
+        else:
+            r["status"] = "warning"
+            gh("warning", label)
+
+    for acc_id in sorted(set(active) - matched):
+        gh("warning", f"audit.toml {acc_id} no longer matches any finding; remove it")
+
+    write_summary(report, rows, policy_errors, sorted(set(active) - matched), today)
+    if fail:
+        return finish(1)
+    db = report.get("database") or {}
+    lock = report.get("lockfile") or {}
+    count = lock.get("dependency-count", "?")
+    source = db.get("source") or db.get("url") or "RustSec advisory database"
+    updated = db.get("last-updated", "unknown")
+    print(
+        f"AUDIT OK: checked {count} packages using advisory database "
+        f"{source} (updated {updated})"
+    )
+    return finish(0)
+
+
+def write_summary(report, rows, policy_errors, stale, today):
+    db = report.get("database", {})
+    lock = report.get("lockfile", {})
+    lines = [
+        "### Dependency advisories (cargo audit)",
+        "",
+        f"{lock.get('dependency-count', '?')} crates in Cargo.lock · "
+        f"{db.get('advisory-count', '?')} advisories in the RustSec DB "
+        f"(updated {db.get('last-updated', '?')}) · run on {today}",
+        "",
+    ]
+    for title, sc in (
+        ("Runtime: compiled into the deployed wasm", "runtime"),
+        ("Build-time: proc-macros / build scripts", "build"),
+        ("Dev-only: tests, never deployed", "dev"),
+    ):
+        mine = [r for r in rows if r["scope"] == sc]
+        lines.append(f"#### {title}")
+        if not mine:
+            lines += ["", "No findings.", ""]
+            continue
+        lines += ["", "| Advisory | Crate | Kind | Status |", "|---|---|---|---|"]
+        for r in mine:
+            link = f"[{r['id']}]({r['url']})" if r["url"] else r["id"]
+            lines.append(f"| {link} {r['title']} | `{r['crate']} {r['version']}` | {r['kind']} | {r['status']} |")
+        lines.append("")
+    if policy_errors or stale:
+        lines.append("#### audit.toml")
+        lines += [f"- ❌ {m}" for m in policy_errors]
+        lines += [f"- ⚠️ `{s}` is stale (matches nothing)" for s in stale]
+        lines.append("")
+
+    text = "\n".join(lines)
+    print(text)
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a") as f:
+            f.write(text + "\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

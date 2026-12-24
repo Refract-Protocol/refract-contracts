@@ -20,9 +20,6 @@ pub enum TtlError {
     /// Both values are included so the caller can see exactly what was wrong:
     /// `threshold` must be strictly less than `extend_to`.
     ThresholdNotBelowExtendTo { threshold: u32, extend_to: u32 },
-    /// The requested extension duration was zero or negative, or the resulting
-    /// TTL would overflow the current TTL.
-    InvalidDuration,
 }
 
 impl core::fmt::Display for TtlError {
@@ -34,10 +31,6 @@ impl core::fmt::Display for TtlError {
             } => write!(
                 f,
                 "TTL bump threshold ({threshold}) must be below extend_to ({extend_to})"
-            ),
-            TtlError::InvalidDuration => write!(
-                f,
-                "TTL extension duration must be positive and must not overflow the current TTL"
             ),
         }
     }
@@ -76,21 +69,6 @@ pub fn bump(threshold: u32, extend_to: u32) -> Result<(u32, u32), TtlError> {
         });
     }
     Ok((threshold, extend_to))
-}
-
-/// Extend `current_ttl` by `duration`, rejecting zero/negative durations and
-/// any addition that would overflow the current TTL.
-///
-/// `duration` is a signed integer so negative requests can be rejected rather
-/// than silently wrapping. All arithmetic stays in integer units.
-pub fn extend(current_ttl: u32, duration: i64) -> Result<u32, TtlError> {
-    if duration <= 0 {
-        return Err(TtlError::InvalidDuration);
-    }
-    let duration = u32::try_from(duration).map_err(|_| TtlError::InvalidDuration)?;
-    current_ttl
-        .checked_add(duration)
-        .ok_or(TtlError::InvalidDuration)
 }
 
 #[cfg(test)]
@@ -142,16 +120,5 @@ mod tests {
         assert_eq!(clamp_extend(MAX_TTL_EXTEND), MAX_TTL_EXTEND);
         assert_eq!(clamp_extend(u32::MAX), MAX_TTL_EXTEND);
         assert_eq!(clamp_extend(100_000), 100_000);
-    }
-
-    #[test]
-    fn extend_rejects_zero_negative_and_overflow() {
-        assert_eq!(extend(100, 0), Err(TtlError::InvalidDuration));
-        assert_eq!(extend(100, -1), Err(TtlError::InvalidDuration));
-        assert_eq!(extend(100, i64::MIN), Err(TtlError::InvalidDuration));
-        assert_eq!(extend(u32::MAX, 1), Err(TtlError::InvalidDuration));
-        assert_eq!(extend(u32::MAX - 1, 2), Err(TtlError::InvalidDuration));
-        assert_eq!(extend(100, i64::from(u32::MAX) + 1), Err(TtlError::InvalidDuration));
-        assert_eq!(extend(100, 50), Ok(150));
     }
 }

@@ -69,17 +69,12 @@ pub enum RefractError {
     /// The principal is already registered (for example a payout recipient
     /// re-registered in the payout registry).
     AlreadyRegistered = 115,
-    /// The appeal window for a decision has closed; the decision is final.
-    AppealWindowClosed = 116,
-    /// The recipient was rejected by the allowlist check (not on the
-    /// allowlist, or the allowlist is disabled).
-    RecipientNotAllowed = 116,
 }
 
 impl RefractError {
     /// Every variant, in discriminant order. Used by the round-trip tests
     /// and handy for off-chain decoders.
-    pub const ALL: [RefractError; 20] = [
+    pub const ALL: [RefractError; 19] = [
         RefractError::AlreadyInitialized,
         RefractError::NotInitialized,
         RefractError::Unauthorized,
@@ -99,8 +94,6 @@ impl RefractError {
         RefractError::Overflow,
         RefractError::InvalidState,
         RefractError::AlreadyRegistered,
-        RefractError::AppealWindowClosed,
-        RefractError::RecipientNotAllowed,
     ];
 
     /// The stable `u32` code carried by a revert.
@@ -143,42 +136,6 @@ impl RefractError {
     }
 }
 
-/// Convert the shared error type from `shared/src/lib.rs` into a
-/// [`RefractError`].
-///
-/// Each shared variant maps to the `interfaces` variant with the same
-/// meaning. Variants with no direct counterpart fall back to
-/// [`RefractError::InvalidState`], which is the documented catch-all for
-/// failures the shared enum does not model.
-impl From<shared::Error> for RefractError {
-    fn from(err: shared::Error) -> Self {
-        match err {
-            shared::Error::AlreadyInitialized => RefractError::AlreadyInitialized,
-            shared::Error::NotInitialized => RefractError::NotInitialized,
-            shared::Error::Unauthorized => RefractError::Unauthorized,
-            shared::Error::NotFound => RefractError::NotFound,
-            shared::Error::InvalidAmount => RefractError::InvalidAmount,
-            shared::Error::InsufficientFunds => RefractError::InsufficientFunds,
-            shared::Error::Paused => RefractError::Paused,
-            shared::Error::Expired => RefractError::Expired,
-            shared::Error::CapExceeded => RefractError::CapExceeded,
-            shared::Error::TimelockPending => RefractError::TimelockPending,
-            shared::Error::NoPendingAdmin => RefractError::NoPendingAdmin,
-            shared::Error::InvalidArgument => RefractError::InvalidArgument,
-            shared::Error::AlreadyExists => RefractError::AlreadyExists,
-            shared::Error::AlreadyProcessed => RefractError::AlreadyProcessed,
-            shared::Error::OutOfOrder => RefractError::OutOfOrder,
-            shared::Error::NothingToClaim => RefractError::NothingToClaim,
-            shared::Error::Overflow => RefractError::Overflow,
-            shared::Error::InvalidState => RefractError::InvalidState,
-            shared::Error::AlreadyRegistered => RefractError::AlreadyRegistered,
-            // Documented fallback for shared variants with no direct
-            // `interfaces` counterpart.
-            _ => RefractError::InvalidState,
-        }
-    }
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
@@ -186,7 +143,7 @@ mod test {
     #[test]
     fn discriminants_are_pinned() {
         // Changing any of these is an ABI break: append new variants instead.
-        let expected: [(RefractError, u32); 20] = [
+        let expected: [(RefractError, u32); 19] = [
             (RefractError::AlreadyInitialized, 1),
             (RefractError::NotInitialized, 2),
             (RefractError::Unauthorized, 3),
@@ -206,8 +163,6 @@ mod test {
             (RefractError::Overflow, 113),
             (RefractError::InvalidState, 114),
             (RefractError::AlreadyRegistered, 115),
-            (RefractError::AppealWindowClosed, 116),
-            (RefractError::RecipientNotAllowed, 116),
         ];
         for (err, code) in expected {
             assert_eq!(err.code(), code);
@@ -245,50 +200,16 @@ mod test {
         assert_eq!(
             RefractError::from_invoke_result(
                 Err(InvokeError::Contract(102)),
-RefractError::InvalidState
+                RefractError::InvalidState
             ),
             RefractError::InsufficientFunds
         );
-assert_eq!(
+        assert_eq!(
             RefractError::from_invoke_result(
-                Err(InvokeError::Contract(4)),
+                Err(InvokeError::Contract(7)),
                 RefractError::InvalidState
             ),
-        assert_eq!(
-            RefractError::from_invoke_result(Err(InvokeError::Abort), RefractError::InvalidState),
             RefractError::InvalidState
         );
-        assert_eq!(
-            RefractError::from_invoke_result(Err(InvokeError::Abort), RefractError::InvalidState),
-            RefractError::InvalidState
-        );
-    }
-
-    #[test]
-    fn shared_errors_map_to_interfaces_errors() {
-        let cases: [(shared::Error, RefractError); 19] = [
-            (shared::Error::AlreadyInitialized, RefractError::AlreadyInitialized),
-            (shared::Error::NotInitialized, RefractError::NotInitialized),
-            (shared::Error::Unauthorized, RefractError::Unauthorized),
-            (shared::Error::NotFound, RefractError::NotFound),
-            (shared::Error::InvalidAmount, RefractError::InvalidAmount),
-            (shared::Error::InsufficientFunds, RefractError::InsufficientFunds),
-            (shared::Error::Paused, RefractError::Paused),
-            (shared::Error::Expired, RefractError::Expired),
-            (shared::Error::CapExceeded, RefractError::CapExceeded),
-            (shared::Error::TimelockPending, RefractError::TimelockPending),
-            (shared::Error::NoPendingAdmin, RefractError::NoPendingAdmin),
-            (shared::Error::InvalidArgument, RefractError::InvalidArgument),
-            (shared::Error::AlreadyExists, RefractError::AlreadyExists),
-            (shared::Error::AlreadyProcessed, RefractError::AlreadyProcessed),
-            (shared::Error::OutOfOrder, RefractError::OutOfOrder),
-            (shared::Error::NothingToClaim, RefractError::NothingToClaim),
-            (shared::Error::Overflow, RefractError::Overflow),
-            (shared::Error::InvalidState, RefractError::InvalidState),
-            (shared::Error::AlreadyRegistered, RefractError::AlreadyRegistered),
-        ];
-        for (shared_err, expected) in cases {
-            assert_eq!(RefractError::from(shared_err), expected);
-        }
     }
 }

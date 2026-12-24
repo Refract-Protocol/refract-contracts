@@ -24,24 +24,12 @@ pub enum BondState {
     Forfeited,
 }
 
-/// Why a bond was forfeited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForfeitReason {
-    /// The applicant missed a deadline.
-    MissedDeadline,
-    /// The application failed review.
-    FailedReview,
-    /// The application was spam or abuse.
-    Spam,
-}
-
 /// The bond held for one application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bond {
     pub applicant: Applicant,
     pub amount: i128,
     pub state: BondState,
-    pub forfeit_reason: Option<ForfeitReason>,
 }
 
 /// Why a bond operation was refused.
@@ -97,7 +85,6 @@ impl BondBook {
                 applicant,
                 amount: self.amount,
                 state: BondState::Held,
-                forfeit_reason: None,
             },
         );
         Ok(())
@@ -105,17 +92,12 @@ impl BondBook {
 
     /// Returns the bond after a good-faith review.
     pub fn refund(&mut self, caller: Applicant, application: ApplicationId) -> Result<i128, BondError> {
-        self.settle(caller, application, BondState::Refunded, None)
+        self.settle(caller, application, BondState::Refunded)
     }
 
     /// Keeps the bond for spam or abuse.
-    pub fn forfeit(
-        &mut self,
-        caller: Applicant,
-        application: ApplicationId,
-        reason: ForfeitReason,
-    ) -> Result<i128, BondError> {
-        self.settle(caller, application, BondState::Forfeited, Some(reason))
+    pub fn forfeit(&mut self, caller: Applicant, application: ApplicationId) -> Result<i128, BondError> {
+        self.settle(caller, application, BondState::Forfeited)
     }
 
     /// The bond for an application, if one was posted.
@@ -146,7 +128,6 @@ impl BondBook {
         caller: Applicant,
         application: ApplicationId,
         outcome: BondState,
-        reason: Option<ForfeitReason>,
     ) -> Result<i128, BondError> {
         if caller != self.governance {
             return Err(BondError::Unauthorized);
@@ -159,7 +140,6 @@ impl BondBook {
             return Err(BondError::AlreadySettled);
         }
         bond.state = outcome;
-        bond.forfeit_reason = reason;
         Ok(bond.amount)
     }
 }
@@ -187,19 +167,8 @@ mod tests {
     fn spam_forfeits_the_bond() {
         let mut book = book();
         book.post(7, APPLICANT).unwrap();
-        assert_eq!(book.forfeit(GOVERNANCE, 7, ForfeitReason::Spam), Ok(50));
+        assert_eq!(book.forfeit(GOVERNANCE, 7), Ok(50));
         assert_eq!(book.bond(7).unwrap().state, BondState::Forfeited);
-    }
-
-    #[test]
-    fn a_forfeit_records_its_reason() {
-        let mut book = book();
-        book.post(7, APPLICANT).unwrap();
-        book.forfeit(GOVERNANCE, 7, ForfeitReason::MissedDeadline).unwrap();
-        assert_eq!(
-            book.bond(7).unwrap().forfeit_reason,
-            Some(ForfeitReason::MissedDeadline)
-        );
     }
 
     #[test]
@@ -207,10 +176,7 @@ mod tests {
         let mut book = book();
         book.post(7, APPLICANT).unwrap();
         book.refund(GOVERNANCE, 7).unwrap();
-        assert_eq!(
-            book.forfeit(GOVERNANCE, 7, ForfeitReason::Spam),
-            Err(BondError::AlreadySettled)
-        );
+        assert_eq!(book.forfeit(GOVERNANCE, 7), Err(BondError::AlreadySettled));
         assert_eq!(book.refund(GOVERNANCE, 7), Err(BondError::AlreadySettled));
     }
 

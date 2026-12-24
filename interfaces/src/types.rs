@@ -233,69 +233,51 @@ pub struct StakeInfo {
     pub active_value: Amount,
     /// Current value of `cooling_shares`, rounded down.
     pub cooling_value: Amount,
+    /// When the cooling shares can be withdrawn (0 if none are cooling).
+    pub unlock_at: u64,
+}
 
-// ── Version ──────────────────────────────────────────────────────────────────
+// ── Bounty ───────────────────────────────────────────────────────────────────
 
-/// A semantic version triple `(major, minor, patch)`.
-///
-/// Ordering is lexicographic over `(major, minor, patch)`: a version with a
-/// higher `major` is greater regardless of `minor`/`patch`, and likewise for
-/// `minor` before `patch`. Equality holds when all three components match.
+/// Immutable record that a disclosure was rewarded by `RefractBounty`. Only
+/// the report hash is stored on-chain; the details stay off-chain.
 #[contracttype]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
-pub struct Version {
-    /// Major version component.
-    pub major: u32,
-    /// Minor version component.
-    pub minor: u32,
-    /// Patch version component.
-    pub patch: u32,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AwardRecord {
+    /// Researcher who was paid.
+    pub researcher: Address,
+    /// Amount paid.
+    pub amount: Amount,
+    /// Commitment to the off-chain report.
+    pub report_hash: soroban_sdk::BytesN<32>,
+    /// Ledger timestamp of the award.
+    pub timestamp: u64,
 }
 
-impl Version {
-    /// Compare this version against `other` using lexicographic
-    /// `(major, minor, patch)` ordering.
-    ///
-    /// Returns [`core::cmp::Ordering::Less`] when `self` is older than
-    /// `other`, [`core::cmp::Ordering::Equal`] when all three components
-    /// match, and [`core::cmp::Ordering::Greater`] when `self` is newer.
-    ///
-    /// This mirrors the comparison logic in `shared::version` without
-    /// floating point, keeping the crate `#![no_std]`.
-    pub fn compare(&self, other: &Version) -> core::cmp::Ordering {
-        self.major
-            .cmp(&other.major)
-            .then_with(|| self.minor.cmp(&other.minor))
-            .then_with(|| self.patch.cmp(&other.patch))
-    }
+// ── Grants ───────────────────────────────────────────────────────────────────
+
+/// One milestone of a grant.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Milestone {
+    /// Amount released when this milestone is confirmed.
+    pub amount: Amount,
+    /// Whether delivery has been confirmed.
+    pub confirmed: bool,
+    /// Whether the confirmed amount has been claimed.
+    pub claimed: bool,
 }
 
-#[cfg(test)]
-mod version_tests {
-    use super::*;
-    use core::cmp::Ordering;
-
-    #[test]
-    fn version_ordering_equal() {
-        let a = Version { major: 1, minor: 2, patch: 3 };
-        let b = Version { major: 1, minor: 2, patch: 3 };
-        assert_eq!(a.compare(&b), Ordering::Equal);
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn version_ordering_greater() {
-        let a = Version { major: 2, minor: 0, patch: 0 };
-        let b = Version { major: 1, minor: 9, patch: 9 };
-        assert_eq!(a.compare(&b), Ordering::Greater);
-        assert!(a > b);
-    }
-
-    #[test]
-    fn version_ordering_lesser() {
-        let a = Version { major: 1, minor: 2, patch: 3 };
-        let b = Version { major: 1, minor: 2, patch: 4 };
-        assert_eq!(a.compare(&b), Ordering::Less);
-        assert!(a < b);
-    }
+/// A grant approved through `RefractGrants`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Grant {
+    /// Receives released funds.
+    pub recipient: Address,
+    /// Total across all milestones.
+    pub total_amount: Amount,
+    /// Milestones in release order.
+    pub milestones: Vec<Milestone>,
+    /// Whether the grant has been approved.
+    pub approved: bool,
 }

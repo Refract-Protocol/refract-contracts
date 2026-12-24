@@ -58,15 +58,3 @@ sanity-check it:
 - `hash` — the ledger hash as a hex string.
 - `entries` — one object per contract state entry, each with `contract`,
   `key`, `value`, and the base64-encoded `xdr` representation of `value`.
-
-### Using the fixture during archive restore
-
-When following [`docs/archive-restore.md`](../../docs/archive-restore.md), the
-snapshot harness loads this fixture from
-`snapshot_harness/fixtures/testnet-ledger.json` (JSON, `schema`/`version` `1`).
-After restoring, verify the fixture is present and well-formed before running
-the harness:
-
-```
-python -c "import json; d=json.load(open('snapshot_harness/fixtures/testnet-ledger.json')); assert d['schema']==1 and d['network']=='testnet' and d['entries']; print('fixture OK:', d['ledger_sequence'])"
-```

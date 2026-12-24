@@ -8,7 +8,6 @@ import re
 import struct
 import subprocess
 import sys
-import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -142,15 +141,6 @@ def log_bump_result(key, tx_hash, status, reason=None):
     print(line, file=sys.stderr, flush=True)
 
 
-def log_bump_warning(key, attempt, max_retries, reason):
-    """Emit a warning line for a failed bump attempt that will be retried."""
-    line = (
-        f"level=warning key={key} attempt={attempt}/{max_retries} "
-        f"status=retry reason={json.dumps(str(reason))}"
-    )
-    print(line, file=sys.stderr, flush=True)
-
-
 def invoke_bump(keeper, contract, extend_to):
     template = contract.get("bump_command", [])
     if not template:
@@ -171,109 +161,6 @@ def invoke_bump(keeper, contract, extend_to):
     return parse_bump_response(proc)
 
 
-def load_snapshot(path):
-    """Load the ledger snapshot once and return ``(entries, mtime)``.
-
-    The snapshot is a JSON mapping of contract name to a list of TTL entries
-    (or a list of ``{"contract": ..., "entries": [...]}`` records). The
-    returned ``mtime`` is used to detect changes between ticks so the keeper
-    can reload incrementally instead of re-parsing on every tick.
-    """
-    if path is None:
-        return {}, None
-    try:
-        stat = path.stat()
-    except FileNotFoundError:
-        return {}, None
-    with path.open("rb") as snapshot_file:
-        data = json.load(snapshot_file)
-    entries = {}
-    if isinstance(data, dict):
-        for name, value in data.items():
-            if isinstance(value, dict) and "entries" in value:
-                entries[name] = list(value["entries"])
-            elif isinstance(value, list):
-                entries[name] = list(value)
-    elif isinstance(data, list):
-        for record in data:
-            if isinstance(record, dict) and "contract" in record:
-                entries[record["contract"]] = list(record.get("entries", []))
-    return entries, stat.st_mtime
-
-
-def refresh_snapshot(path, entries, mtime):
-    """Reload the snapshot only when the file's mtime has changed."""
-    if path is None:
-        return entries, mtime
-    try:
-        current = path.stat().st_mtime
-    except FileNotFoundError:
-        return entries, mtime
-    if mtime is None or current != mtime:
-        return load_snapshot(path)
-    return entries, mtime
-
-
-def load_config(config_path):
-    """Read and parse the TOML config once at startup."""
-    with config_path.open("rb") as config_file:
-        return tomllib.load(config_file)
-
-
-def run_tick(config, action, dry_run):
-    keeper = config["keeper"]
-    threshold = int(keeper["threshold"])
-    extend_to = int(keeper["extend_to"])
-    rpc_url = keeper["rpc_url"]
-    report = []
-    failed = False
-    first_tick = True
-    for contract in config.get("contracts", []):
-        try:
-            result = query_contract_ttl(rpc_url, contract)
-            first_tick = False
-            needs_bump = (
-                result["configured"]
-                and result["remaining_ttl"] < threshold
-            )
-            result["needs_bump"] = needs_bump
-            result["action"] = "noop"
-            if needs_bump and action == "bump":
-                if dry_run:
-                    result["would_extend"] = keys_below_threshold(
-                        contract, result, threshold
-                    )
-                    result["action"] = "dry_run_bump"
-                    result["status"] = "dry_run"
-                    log_bump_result(contract["name"], "-", "dry_run")
-                else:
-                    tx_hash, success, reason = invoke_bump(
-                        keeper, contract, extend_to
-                    )
-                    result["status"] = "success" if success else "failure"
-                    result["tx_hash"] = tx_hash
-                    result["action"] = "bumped" if success else "failed"
-                    log_bump_result(
-                        contract["name"],
-                        tx_hash,
-                        result["status"],
-                        reason,
-                    )
-                    if not success:
-                        failed = True
-            report.append(result)
-        except RPCUnreachableError as error:
-            if first_tick:
-                print(str(error), file=sys.stderr)
-                return 1
-            tick = len(report) + 1
-            print(
-                f"tick {tick}: RPC unreachable ({rpc_url}): {error}"
-            )
-            failed = True
-    return report, failed
-
-
 def main(argv):
     parser = argparse.ArgumentParser(description="Refract contract TTL keeper")
     parser.add_argument("action", choices=("status", "bump"))
@@ -281,23 +168,99 @@ def main(argv):
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
-config = load_config(args.config)
-    report, failed = run_tick(config, args.action, args.dry_run)
-    if isinstance(report, int):
-        return report
-    print(json.dumps(report, indent=2))
-    return 1 if failed else 0
+    try:
+        with args.config.open("rb") as config_file:
+            config = tomllib.load(config_file)
+    except FileNotFoundError:
+        print(f"ttl_keeper: config file not found: {args.config}", file=sys.stderr)
+        return 1
+    except PermissionError as error:
+        print(f"ttl_keeper: config file is not readable: {args.config} ({error})", file=sys.stderr)
+        return 1
+    except tomllib.TOMLDecodeError as error:
+        print(f"ttl_keeper: config file is not valid TOML: {args.config} ({error})", file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(f"ttl_keeper: could not read config file: {args.config} ({error})", file=sys.stderr)
+        return 1
 
-
-def keys_below_threshold(contract, result, threshold):
-    entries = result.get("entries", [])
-    keys = contract.get("ttl_keys", [])
-    return [
-        key
-        for key, remaining in zip(keys, entries)
-        if remaining < threshold
-    ]
+    try:
+        keeper = config["keeper"]
+        threshold = int(keeper["threshold"])
+        extend_to = int(keeper["extend_to"])
+        rpc_url = keeper["rpc_url"]
+        report = []
+        failed = False
+        first_tick = True
+        for contract in config.get("contracts", []):
+            try:
+                result = query_contract_ttl(rpc_url, contract)
+                first_tick = False
+                needs_bump = (
+                    result["configured"]
+                    and result["remaining_ttl"] < threshold
+                )
+                result["needs_bump"] = needs_bump
+                result["action"] = "noop"
+                if needs_bump and args.action == "bump":
+                    if args.dry_run:
+                        result["would_extend"] = keys_below_threshold(
+                            contract, result, threshold
+                        )
+                        result["action"] = "dry_run_bump"
+                        result["status"] = "dry_run"
+                        log_bump_result(contract["name"], "-", "dry_run")
+                    else:
+                        tx_hash, success, reason = invoke_bump(
+                            keeper, contract, extend_to
+                        )
+                        result["status"] = "success" if success else "failure"
+                        result["tx_hash"] = tx_hash
+                        result["action"] = "bumped" if success else "failed"
+                        log_bump_result(
+                            contract["name"],
+                            tx_hash,
+                            result["status"],
+                            reason,
+                        )
+                        if not success:
+                            failed = True
+                report.append(result)
+            except RPCUnreachableError as error:
+                if first_tick:
+                    print(str(error), file=sys.stderr)
+                    return 1
+                tick = len(report) + 1
+                print(
+                    f"tick {tick}: RPC unreachable ({rpc_url}): {error}",
+                    file=sys.stderr,
+                )
+                failed = True
+                print(
+                    f"ttl_keeper: {contract.get('name', 'unknown')}: RPC endpoint "
+                    f"{keeper['rpc_url']} failed: {error}",
+                    file=sys.stderr,
+                )
+                report.append({"contract": contract.get("name", "unknown"), "error": str(error)})
+            except Exception as error:
+                first_tick = False
+                failed = True
+                if args.action == "bump":
+                    log_bump_result(
+                        contract.get("name", "unknown"), "-", "failure", str(error)
+                    )
+                report.append({"contract": contract.get("name", "unknown"), "error": str(error)})
+        print(
+            json.dumps(
+                {"action": args.action, "threshold": threshold, "results": report},
+                sort_keys=True,
+            )
+        )
+        return 1 if failed else 0
+    except Exception as error:
+        print(json.dumps({"error": str(error)}), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    raise SystemExit(main(sys.argv[1:]))

@@ -162,59 +162,6 @@ fn quorum_failure_is_defeated() {
 }
 
 #[test]
-fn quorum_failure_records_metric() {
-    let (env, admin, token, alice, _bob, _) = make_env();
-    let gov_id = env.register_contract(None, RefractGovernor);
-    let gov = RefractGovernorClient::new(&env, &gov_id);
-    let high_quorum = GovernorConfig {
-        token: token.clone(),
-        voting_period: 3_600,
-        quorum_bps: 9_999,
-        proposal_threshold: 100_000_000i128,
-        total_supply: TOTAL_SUPPLY,
-    };
-    gov.initialize(&admin, &high_quorum);
-
-    env.ledger().with_mut(|l| l.timestamp = 1_000_000);
-    let target = env.register_contract(None, stub::Stub);
-    let id = gov.propose(
-        &alice,
-        &target,
-        &Symbol::new(&env, "set_value"),
-        &stub_args(&env, 1),
-        &Symbol::new(&env, "prop_qm"),
-    );
-
-    gov.cast_vote(&alice, &id, &true);
-    env.ledger().with_mut(|l| l.timestamp = 1_010_000);
-
-    let status = gov.finalize(&id);
-    assert_eq!(status, ProposalStatus::Defeated);
-
-    // The quorum-failure counter must be incremented exactly once.
-    let count = env.as_contract(&gov_id, || {
-        env.storage()
-            .instance()
-            .get(&Symbol::new(&env, "quorum_failures"))
-            .unwrap_or(0u32)
-    });
-    assert_eq!(count, 1u32);
-}
-
-#[test]
-fn quorum_met_but_approval_threshold_not_met_is_defeated() {
-    let (env, admin, token, alice, bob, _) = make_env();
-    gov.initialize(&admin, &default_config(&token));
-
-        &Symbol::new(&env, "prop_t"),
-
-    // Quorum = 2% of 1500M = 30M. Bob (500M) votes FOR, Alice (1000M) votes
-    // AGAINST: total participation 1500M meets quorum, but approvals (500M)
-    // fall short of the approval threshold.
-    gov.cast_vote(&bob, &id, &true);
-    gov.cast_vote(&alice, &id, &false);
-
-
 fn majority_against_is_defeated() {
     let (env, admin, token, alice, bob, _) = make_env();
     let gov_id = env.register_contract(None, RefractGovernor);
@@ -313,16 +260,41 @@ fn cannot_execute_defeated_proposal() {
         &Symbol::new(&env, "prop_d"),
     );
 
-    // bob (500M) votes FOR, alice (1000M) votes AGAINST → defeated.
-    gov.cast_vote(&bob, &id, &true);
+    // bob votes against, alice votes against too → all against, quorum met but 0 for.
+    gov.cast_vote(&bob, &id, &false);
     gov.cast_vote(&alice, &id, &false);
 
     env.ledger().with_mut(|l| l.timestamp = 1_010_000);
-    let status = gov.finalize(&id);
-    assert_eq!(status, ProposalStatus::Defeated);
+    gov.finalize(&id);
 
-let eta = env.ledger().timestamp() + 100;
-    let res = gov.try_queue(&id, &eta);
-    let res = gov.try_execute(&id);
+    let res = gov.try_queue(&id, &(env.ledger().timestamp() + 100));
     assert_eq!(res, Err(Ok(GovernanceError::WrongState)));
+}
+
+#[test]
+fn tally_matches_hand_computed_votes() {
+    let (env, admin, token, alice, bob, _) = make_env();
+    let gov_id = env.register_contract(None, RefractGovernor);
+    let gov = RefractGovernorClient::new(&env, &gov_id);
+    gov.initialize(&admin, &default_config(&token));
+
+    env.ledger().with_mut(|l| l.timestamp = 1_000_000);
+    let target = env.register_contract(None, stub::Stub);
+    let id = gov.propose(
+        &alice,
+        &target,
+        &Symbol::new(&env, "set_value"),
+        &stub_args(&env, 1),
+        &Symbol::new(&env, "prop_t"),
+    );
+
+    assert_eq!(gov.cast_vote(&alice, &id, &true), 1_000_000_000);
+    assert_eq!(gov.cast_vote(&bob, &id, &false), 500_000_000);
+
+    let p = gov.get_proposal(&id).unwrap();
+    assert_eq!(p.votes_for, 1_000_000_000);
+    assert_eq!(p.votes_against, 500_000_000);
+
+    env.ledger().with_mut(|l| l.timestamp = 1_010_000);
+    assert_eq!(gov.finalize(&id), ProposalStatus::Succeeded);
 }

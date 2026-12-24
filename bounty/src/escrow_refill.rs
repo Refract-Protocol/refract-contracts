@@ -1,33 +1,35 @@
-//! Escrow refill logic for the bounty contract.
+//! Sponsor top-ups and low-balance auto-refill for a bounty program's escrow.
 //!
-//! Issue #704: when an escrow cannot be topped up to the required level, the
-//! failure must be diagnosable. `EscrowRefillError::InsufficientFunds` carries
-//! both the required amount and the available amount (in the existing integer
-//! units — no floating point) so an operator can see the shortfall.
+//! Sponsors can add to a program's escrow at any time. A refill rule says what
+//! to do when the escrow falls below a minimum: top it back up to a target
+//! amount from the sponsor's budget. The rule is set by governance, and its
+//! target must be above its minimum, so each refill leaves the escrow with
+//! headroom. A refill that the sponsor cannot cover is refused, and the escrow
+//! is left unchanged. A refill that would push the escrow past the configured
+//! cap is likewise refused, leaving the escrow unchanged.
 
-use soroban_sdk::{contracterror, contracttype, Env};
-
-/// Structured error returned by the escrow refill path.
-///
-/// `InsufficientFunds` exposes `required` and `available` so callers can
-/// diagnose exactly how much was needed versus how much was on hand.
-#[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
-#[repr(u32)]
-pub enum EscrowRefillError {
-    /// The escrow could not be topped up to `required` because only
-    /// `available` was on hand.
-    InsufficientFunds = 1,
+/// When the escrow drops below `minimum`, top it up to `refill_to`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefillRule {
+    pub minimum: i128,
+    pub refill_to: i128,
 }
 
-/// Result of a refill attempt, carrying the shortfall amounts on failure.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EscrowRefillShortfall {
-    /// Amount the escrow needed to reach the required level.
-    pub required: i128,
-    /// Amount that was actually available to top up the escrow.
-    pub available: i128,
+/// Why an escrow operation was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscrowError {
+    /// Only governance can set a refill rule.
+    Unauthorized,
+    /// Amounts must be positive, and a rule's target must be above its minimum.
+    InvalidAmount,
+    /// The escrow does not hold enough to pay this amount.
+    InsufficientEscrow,
+    /// The sponsor's budget does not cover the refill.
+    InsufficientSponsorFunds,
+    /// The refill would push the escrow past the configured cap.
+    CapExceeded,
+    /// A running total did not fit in an i128.
+    Overflow,
 }
 
 /// A bounty program's escrow balance and its refill rule.
@@ -37,30 +39,7 @@ pub struct ProgramEscrow {
     balance: i128,
     cap: i128,
     rule: Option<RefillRule>,
-}
-
-/// Attempt to top up an escrow from `available` to `required`.
-///
-/// Returns `Ok(())` when `available >= required`. Otherwise returns
-/// `Err(EscrowRefillError::InsufficientFunds)` and records the shortfall in
-/// `shortfall` so the caller can surface both amounts.
-///
-/// The amounts are compared and reported in the existing integer units.
-pub fn refill_escrow(
-    env: &Env,
-    required: i128,
-    available: i128,
-) -> Result<(), EscrowRefillError> {
-    if available < required {
-        env.storage()
-            .instance()
-            .set(&symbol_short!("refill_short"), &EscrowRefillShortfall {
-                required,
-                available,
-            });
-        return Err(EscrowRefillError::InsufficientFunds);
-    }
-    Ok(())
+    cap: i128,
 }
 
 impl ProgramEscrow {
@@ -71,6 +50,7 @@ impl ProgramEscrow {
             balance: 0,
             cap: i128::MAX,
             rule: None,
+            cap: i128::MAX,
         }
     }
 
@@ -87,6 +67,11 @@ impl ProgramEscrow {
     /// The refill rule, if one is set.
     pub fn rule(&self) -> Option<RefillRule> {
         self.rule
+    }
+
+    /// The configured cap on the escrow balance.
+    pub fn cap(&self) -> i128 {
+        self.cap
     }
 
     /// Sets the cap on the escrow balance. Governance only. The cap cannot be
@@ -136,15 +121,6 @@ impl ProgramEscrow {
         Ok(())
     }
 
-    /// Sweeps the entire remaining escrow balance back to the funder and returns
-    /// the amount swept. Used when a bounty winds down so no residual balance is
-    /// left stranded in escrow. Returns `0` when the escrow is already empty.
-    pub fn sweep_residual(&mut self) -> i128 {
-        let residual = self.balance;
-        self.balance = 0;
-        residual
-    }
-
     /// How much the rule would add to the escrow right now, if anything.
     pub fn refill_needed(&self) -> Option<i128> {
         let rule = self.rule?;
@@ -174,16 +150,6 @@ impl ProgramEscrow {
         self.balance = new_balance;
         Ok(needed)
     }
-}
-
-/// Read back the most recent shortfall recorded by `refill_escrow`, if any.
-///
-/// This lets an operator inspect the required and available amounts after a
-/// failed refill without changing the error propagation contract.
-pub fn last_shortfall(env: &Env) -> Option<EscrowRefillShortfall> {
-    env.storage()
-        .instance()
-        .get(&symbol_short!("refill_short"))
 }
 
 #[cfg(test)]
@@ -275,22 +241,9 @@ mod tests {
     }
 
     #[test]
-    fn sweeping_residual_returns_the_remaining_balance_and_empties_escrow() {
-        let mut escrow = escrow();
-        escrow.pay(250).unwrap();
-        assert_eq!(escrow.balance(), 50);
-        assert_eq!(escrow.sweep_residual(), 50);
-        assert_eq!(escrow.balance(), 0);
-        assert_eq!(escrow.sweep_residual(), 0);
-    }
-
-    #[test]
     fn rules_are_governance_only_and_the_target_must_be_above_the_minimum() {
         let mut escrow = ProgramEscrow::new(GOVERNANCE);
-        assert_eq!(
-            escrow.set_rule(2, RULE),
-            Err(EscrowError::Unauthorized)
-        );
+        assert_eq!(escrow.set_rule(2, RULE), Err(EscrowError::Unauthorized));
         assert_eq!(
             escrow.set_rule(
                 GOVERNANCE,
@@ -301,15 +254,12 @@ mod tests {
             ),
             Err(EscrowError::InvalidAmount)
         );
-        assert_eq!(
-            escrow.set_rule(
-                GOVERNANCE,
-                RefillRule {
-                    minimum: -1,
-                    refill_to: 100,
-                }
-            ),
-            Err(EscrowError::InvalidAmount)
-        );
+    }
+
+    #[test]
+    fn payments_cannot_exceed_the_escrow() {
+        let mut escrow = escrow();
+        assert_eq!(escrow.pay(301), Err(EscrowError::InsufficientEscrow));
+        assert_eq!(escrow.balance(), 300);
     }
 }

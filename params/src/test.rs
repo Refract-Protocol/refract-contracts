@@ -76,15 +76,12 @@ fn timelock_can_set_any_parameter() {
 }
 
 #[test]
-fn timelock_cannot_set_unregistered_key() {
+fn timelock_can_set_new_key() {
     let f = setup();
     let key = Symbol::new(&f.env, "custom_param");
     assert_eq!(f.params.get(&key), None);
-    assert_eq!(
-        f.params.try_set(&f.timelock, &key, &42i128),
-        Err(Ok(ParamsError::UnknownKey))
-    );
-    assert_eq!(f.params.get(&key), None);
+    f.params.set(&f.timelock, &key, &42i128);
+    assert_eq!(f.params.get(&key), Some(42i128));
 }
 
 #[test]
