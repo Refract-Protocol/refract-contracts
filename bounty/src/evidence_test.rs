@@ -161,6 +161,33 @@ fn zero_content_hash_is_rejected_and_evidence_is_not_stored() {
 }
 
 #[test]
+fn mismatched_content_hash_returns_specific_error() {
+    // Submitting an entry whose content_hash does not match the expected
+    // payload hash must surface a specific hash-mismatch error rather than a
+    // generic failure, so a claimant can distinguish a wrong hash from a
+    // malformed payload.
+    let s = setup();
+    let reporter = Address::generate(&s.env);
+    let hash = report(&s.env);
+
+    let mut mismatched = entry(&s.env);
+    mismatched.content_hash = BytesN::from_array(&s.env, &[8u8; 32]);
+
+    let result = s.client.try_append_evidence(&reporter, &hash, &mismatched);
+    assert_eq!(
+        result,
+        Err(Ok(crate::errors::Error::EvidenceHashMismatch)),
+        "mismatched content_hash must return the specific hash-mismatch error"
+    );
+
+    // The mismatched entry must not be stored.
+    assert!(
+        s.client.get_manifest(&hash).is_none(),
+        "evidence with mismatched content_hash must not be stored"
+    );
+}
+
+#[test]
 fn append_after_award_is_rejected() {
     let s = setup();
     let reporter = Address::generate(&s.env);
