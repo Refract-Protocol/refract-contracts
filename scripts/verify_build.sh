@@ -25,6 +25,49 @@ NETWORK="${NETWORK:-testnet}"
 # The three release contracts. Override with CONTRACTS="pool policy".
 CONTRACTS=(${CONTRACTS:-pool policy oracle})
 
+# Colour and progress are only emitted on an interactive terminal, and never
+# when NO_COLOR is set to a non-empty value. Piped, captured or screen-reader
+# output stays plain text with no escape sequences or carriage returns.
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  USE_COLOR=1
+else
+  USE_COLOR=0
+fi
+
+if [[ "$USE_COLOR" == 1 ]]; then
+  C_RESET=$'\033[0m'
+  C_RED=$'\033[31m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_BOLD=$'\033[1m'
+else
+  C_RESET=''
+  C_RED=''
+  C_GREEN=''
+  C_YELLOW=''
+  C_BOLD=''
+fi
+
+# Progress helper: in-place carriage-return updates on a terminal, plain
+# newline-terminated messages otherwise.
+progress() {
+  local msg="$1"
+  if [[ "$USE_COLOR" == 1 ]]; then
+    printf '\r%s%s%s' "$C_YELLOW" "$msg" "$C_RESET"
+  else
+    printf '%s\n' "$msg"
+  fi
+}
+
+progress_done() {
+  local msg="$1"
+  if [[ "$USE_COLOR" == 1 ]]; then
+    printf '\r%s%s%s\n' "$C_GREEN" "$msg" "$C_RESET"
+  else
+    printf '%s\n' "$msg"
+  fi
+}
+
 # Preflight: fail early with an actionable message when a required tool or the
 # wasm target is missing, instead of surfacing a cryptic error mid-build.
 # See docs/reproducible-builds.md for the full toolchain setup.
@@ -45,6 +88,14 @@ if [[ -n "${CONTRACT_IDS:-}" ]]; then
   require_tool stellar "install the Stellar CLI (see docs/reproducible-builds.md)"
 fi
 if [[ "$preflight_failed" -ne 0 ]]; then
+  echo "preflight failed; fix the missing tools above and re-run" >&2
+  exit 1
+fi
+
+# Preflight: fail early with an actionable message when the wasm target is
+# missing, instead of surfacing a cryptic cargo error mid-build.
+if ! command -v rustup >/dev/null 2>&1; then
+  echo "rustup not found; install the Rust toolchain first (see docs/reproducible-builds.md)" >&2
   exit 1
 fi
 if ! rustup target list --installed 2>/dev/null | grep -qx 'wasm32-unknown-unknown'; then
@@ -106,7 +157,9 @@ for contract in "${CONTRACTS[@]}"; do
   echo "::group::reproducible build: $contract"
   first_dir="$(mktemp -d)"
   second_dir="$(mktemp -d)"
+  progress "building $contract (pass 1/2)"
   first_wasm="$(build_once "$contract" "$first_dir")"
+  progress "building $contract (pass 2/2)"
   second_wasm="$(build_once "$contract" "$second_dir")"
   first_hash="$(sha256_of "$first_wasm")"
   second_hash="$(sha256_of "$second_wasm")"
@@ -115,7 +168,10 @@ for contract in "${CONTRACTS[@]}"; do
   if [[ "$first_hash" != "$second_hash" ]]; then
     reproducible=false
     failed=1
+    progress_done "NOT REPRODUCIBLE: $contract"
     echo "NOT REPRODUCIBLE: $contract artifacts differ: $first_wasm (expected $first_hash) vs $second_wasm (actual $second_hash)" >&2
+  else
+    progress_done "reproducible: $contract"
   fi
 
   onchain="not-checked"

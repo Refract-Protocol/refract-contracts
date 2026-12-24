@@ -114,7 +114,7 @@ def main():
     if broken_links:
         print(f"\nFound {len(broken_links)} broken link(s):")
         for src, line_no, target, reason in broken_links:
-            print(f"  {src}:{line_no}: {target} ({reason})")
+            print(f"{src}:{line_no}: {target} ({reason})")
         sys.exit(1)
     else:
         print("All markdown cross-references and links verified successfully!")
