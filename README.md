@@ -238,3 +238,6 @@ We welcome contributors — see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and our [
 
 <!-- handsoff-issue-686 -->
 - #686: `pool::pricing` recomputes the curve parameters on every quote
+
+<!-- handsoff-issue-709 -->
+- #709: `pool::pricing` returns a quote for a deposit of zero tokens
