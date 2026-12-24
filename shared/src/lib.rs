@@ -31,6 +31,7 @@ pub fn validate_ttl_extension(current_ttl: u64, duration: i64) -> Result<u64, ()
 mod tests {
 use super::version::{self, Version};
 use super::validate_ttl_extension;
+use super::guardians::{self, GuardianError};
 
     #[test]
     fn version_accessor_matches_constant() {
@@ -66,4 +67,16 @@ use super::validate_ttl_extension;
         assert_eq!(validate_ttl_extension(100, -1), Err(()));
         assert_eq!(validate_ttl_extension(u64::MAX, 1), Err(()));
         assert_eq!(validate_ttl_extension(100, 50), Ok(150));
+
+    fn removing_unknown_guardian_returns_error_and_leaves_set_unchanged() {
+        let mut set = guardians::GuardianSet::new();
+        set.add(1).unwrap();
+        set.add(2).unwrap();
+
+        let result = set.remove(3);
+        assert_eq!(result, Err(GuardianError::UnknownGuardian));
+        assert_eq!(set.len(), 2);
+        assert!(set.contains(1));
+        assert!(set.contains(2));
+        assert!(!set.contains(3));
 }

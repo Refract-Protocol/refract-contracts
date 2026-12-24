@@ -244,3 +244,6 @@ We welcome contributors — see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and our [
 
 <!-- handsoff-issue-693 -->
 - #693: SPEC.md still describes the pre-consolidation storage layout
+
+<!-- handsoff-issue-717 -->
+- #717: `cargo xtask` has no discoverable entry point for new contributors

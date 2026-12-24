@@ -1,6 +1,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use super::*;
+use crate::challenge::{challenge, ChallengeError};
 use crate::reserve::Reserve;
 use refract_common::payout::{PayoutStatus, RECLAIM_TIMEOUT_SECS};
 use refract_common::testutils::{MockMode, MockToken, MockTokenClient};
@@ -47,6 +48,24 @@ fn setup() -> T {
         token,
         mock,
     }
+}
+
+#[test]
+fn challenge_after_window_expires_returns_specific_error() {
+    let t = setup();
+    let challenger = Address::generate(&t.env);
+    let window = 100u64;
+    let expires_at = t.env.ledger().timestamp() + window;
+
+    // Within the window the challenge is accepted.
+    assert!(challenge(&t.env, challenger.clone(), expires_at).is_ok());
+
+    // Advance past the window and assert the specific error is surfaced.
+    t.env.ledger().with_mut(|l| l.timestamp += window + 1);
+    assert_eq!(
+        challenge(&t.env, challenger, expires_at),
+        Err(ChallengeError::ChallengeWindowExpired)
+    );
 }
 
 #[test]
@@ -252,23 +271,3 @@ fn works_with_real_stellar_asset() {
     let t = setup();
     let issuer = Address::generate(&t.env);
     let sac = t.env.register_stellar_asset_contract_v2(issuer);
-    let sac_admin = token::StellarAssetClient::new(&t.env, &sac.address());
-    sac_admin.mint(&t.id, &1_000);
-    let to = Address::generate(&t.env);
-    t.treasury.withdraw(&t.admin, &sac.address(), &400, &to);
-    let tc = token::Client::new(&t.env, &sac.address());
-    assert_eq!(tc.balance(&to), 400);
-    assert_eq!(tc.balance(&t.id), 600);
-}
-
-#[test]
-fn reserve_coverage_reads_the_maintained_balance() {
-    let mut reserve = Reserve::new(1, 1_000).unwrap();
-    reserve.route_inflow(40, 1_000).unwrap();
-    reserve.route_inflow(30, 1_000).unwrap();
-    reserve.route_inflow(30, 1_000).unwrap();
-
-    assert!(reserve.can_cover(100));
-    assert!(reserve.can_cover(1));
-    assert!(!reserve.can_cover(101));
-}

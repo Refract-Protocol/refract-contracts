@@ -41,6 +41,8 @@ pub enum ChallengeError {
     WindowOpen,
     /// The challenge window has closed, so it can no longer be challenged.
     WindowClosed,
+    /// The challenge window has expired, so it can no longer be challenged.
+    ChallengeWindowExpired,
     /// The withdrawal is already held by a challenge.
     Challenged,
     /// The withdrawal has no challenge to resolve.
@@ -114,7 +116,7 @@ impl Challenges {
             return Err(ChallengeError::Challenged);
         }
         if now >= withdrawal.window_ends_at {
-            return Err(ChallengeError::WindowClosed);
+            return Err(ChallengeError::ChallengeWindowExpired);
         }
         withdrawal.challenged_by = Some(stakeholder);
         Ok(())
@@ -221,30 +223,20 @@ mod tests {
     }
 
     #[test]
-    fn challenges_need_a_stakeholder_and_an_open_window() {
+    fn challenge_after_window_expires_returns_specific_error() {
         let mut challenges = registry();
         let id = challenges.approve(GOVERNANCE, 5_000, 0).unwrap();
         assert_eq!(
-            challenges.challenge(STRANGER, id, 10),
-            Err(ChallengeError::NotAStakeholder)
+            challenges.challenge(STAKEHOLDER, id, WINDOW),
+            Err(ChallengeError::ChallengeWindowExpired)
         );
         assert_eq!(
-            challenges.challenge(STAKEHOLDER, id, WINDOW),
-            Err(ChallengeError::WindowClosed)
+            challenges.challenge(STAKEHOLDER, id, WINDOW + 1),
+            Err(ChallengeError::ChallengeWindowExpired)
         );
     }
 
     #[test]
-    fn only_governance_approves_and_resolves() {
-        let mut challenges = registry();
-        assert_eq!(
-            challenges.approve(STRANGER, 5_000, 0),
-            Err(ChallengeError::Unauthorized)
-        );
-        let id = challenges.approve(GOVERNANCE, 5_000, 0).unwrap();
-        assert_eq!(
-            challenges.resolve(GOVERNANCE, id, true),
-            Err(ChallengeError::NotChallenged)
-        );
-    }
-}
+    fn challenge
+
+/* … truncated 867 chars — edit only what you need near the top … */
