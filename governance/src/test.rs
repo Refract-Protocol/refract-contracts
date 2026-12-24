@@ -202,6 +202,19 @@ fn quorum_failure_records_metric() {
 }
 
 #[test]
+fn quorum_met_but_approval_threshold_not_met_is_defeated() {
+    let (env, admin, token, alice, bob, _) = make_env();
+    gov.initialize(&admin, &default_config(&token));
+
+        &Symbol::new(&env, "prop_t"),
+
+    // Quorum = 2% of 1500M = 30M. Bob (500M) votes FOR, Alice (1000M) votes
+    // AGAINST: total participation 1500M meets quorum, but approvals (500M)
+    // fall short of the approval threshold.
+    gov.cast_vote(&bob, &id, &true);
+    gov.cast_vote(&alice, &id, &false);
+
+
 fn majority_against_is_defeated() {
     let (env, admin, token, alice, bob, _) = make_env();
     let gov_id = env.register_contract(None, RefractGovernor);
@@ -300,6 +313,7 @@ fn cannot_execute_defeated_proposal() {
         &Symbol::new(&env, "prop_d"),
     );
 
+    // bob (500M) votes FOR, alice (1000M) votes AGAINST → defeated.
     gov.cast_vote(&bob, &id, &true);
     gov.cast_vote(&alice, &id, &false);
 
@@ -307,6 +321,8 @@ fn cannot_execute_defeated_proposal() {
     let status = gov.finalize(&id);
     assert_eq!(status, ProposalStatus::Defeated);
 
+let eta = env.ledger().timestamp() + 100;
+    let res = gov.try_queue(&id, &eta);
     let res = gov.try_execute(&id);
     assert_eq!(res, Err(Ok(GovernanceError::WrongState)));
 }
