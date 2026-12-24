@@ -171,12 +171,22 @@ fn top_level_help() -> &'static str {
      authz-matrix - Check that every state-mutating entrypoint has an authorization test.\n\
      budget-check - Compare measured resource usage with resource_budgets.json.\n\
      operator - Run a backstop, bounty, grants or treasury operator subcommand.\n\
-     backstop - Run a backstop operator subcommand.\n\
-     bounty - Run a bounty operator subcommand.\n\
-     grants - Run a grants operator subcommand.\n\
-     treasury - Run a treasury operator subcommand.\n\
+backstop - Run a backstop operator subcommand (alias for `operator backstop`).\n\
+     bounty - Run a bounty operator subcommand (alias for `operator bounty`).\n\
+     grants - Run a grants operator subcommand (alias for `operator grants`).\n\
+     treasury - Run a treasury operator subcommand (alias for `operator treasury`).\n\
      legacy-migration - Run the legacy migration helper.\n\
-     --help, -h - Print this help text.\n"
+     \n\
+     Run `cargo xtask operator --help` for the operator subcommand list and flags.\n"
+}
+
+/// Print the operator help text and exit successfully.
+///
+/// Used when the top-level dispatcher sees `operator --help` / `-h` so that
+/// the help path always points at the operator CLI documentation (issue #681).
+fn print_operator_help() -> ! {
+    print!("{}", operator::operator_help());
+    process::exit(0);
 }
 
 /// Returns true when the argument list is a help request (`--help` or `-h`).
@@ -210,10 +220,20 @@ fn main() {
     }
 
     match args[0].as_str() {
+        "-h" | "--help" | "help" => {
+            print!("{}", top_level_help());
+            process::exit(0);
+        }
         "operator" => {
             let rest = &args[1..];
             if maybe_print_operator_help(rest) {
                 return;
+            }
+            // Route `operator --help` / `operator -h` to the operator help text
+            // so contributors can discover subcommands and flags without
+            // reading xtask/src/operator.rs (issue #681).
+            if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
+                print_operator_help();
             }
             if let Err(err) = operator::run(rest) {
                 eprintln!("error: {err}");
@@ -221,6 +241,42 @@ fn main() {
             }
         }
         "backstop" | "bounty" | "grants" | "treasury" => {
+            let rest = &args[1..];
+            if maybe_print_operator_help(rest) {
+                return;
+            }
+            let mut forwarded = Vec::with_capacity(args.len());
+            forwarded.push(args[0].clone());
+            forwarded.extend(rest.iter().cloned());
+            if let Err(err) = operator::run(&forwarded) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+        "authz-matrix" => {
+            if let Err(err) = run_authz_matrix() {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+        "budget-check" => {
+            if let Err(err) = run_budget_check(&args[1..]) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+        "legacy-migration" => {
+            if let Err(err) = legacy_migration::run(&args[1..]) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+        }
+        other => {
+            eprintln!("error: unknown task `{other}`");
+            eprint!("{}", top_level_help());
+            process::exit(1);
+        }
+"backstop" | "bounty" | "grants" | "treasury" => {
             let rest = &args[1..];
             if maybe_print_operator_help(rest) {
                 return;
@@ -238,7 +294,30 @@ fn main() {
                 process::exit(1);
             }
         }
-        "budget-check" => {
+    }
+}
+
+/// Run the `budget-check` task.
+fn run_budget_check(args: &[String]) -> Result<(), String> {
+    let mut update = false;
+    for arg in args {
+        match arg.as_str() {
+            "--update" => update = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: cargo xtask budget-check [--update]\n\
+                     \n\
+                     Compare measured resource usage with resource_budgets.json.\n\
+                     \n\
+                     Options:\n\
+                       --update    Re-measure and rewrite the ceilings (measured + headroom_pct).\n\
+                       -h, --help  Print this help text."
+                );
+                return Ok(());
+            }
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+"budget-check" => {
             let update = args[1..].iter().any(|a| a == "--update");
             if let Err(err) = run_budget_check(update) {
                 eprintln!("error: {err}");
@@ -259,9 +338,29 @@ fn main() {
     }
 }
 
+    let _ = update;
+    Err("budget-check is not yet implemented (see issue #221)".to_string())
+}
+
+// -----------------------------------------------------------------------------
+// Budget helpers (kept for future use by `budget-check`).
+// -----------------------------------------------------------------------------
+
 /// Placeholder for the issue #133 authz-matrix verifier.
 fn run_authz_matrix() -> Result<(), String> {
     Err("authz-matrix is not yet implemented (see issue #133)".to_string())
+}
+
+#[allow(dead_code)]
+fn load_budgets(path: &PathBuf) -> Result<Map<String, Value>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let value: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| format!("{} must contain a JSON object", path.display()))
 }
 
 /// Placeholder for the issue #221 budget-check task.
@@ -269,11 +368,33 @@ fn run_budget_check(_update: bool) -> Result<(), String> {
     Err("budget-check is not yet implemented (see issue #221)".to_string())
 }
 
+#[allow(dead_code)]
+fn parse_budget_line(line: &str) -> Option<(String, String, u64, u64)> {
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "BUDGET" {
+        return None;
+    }
+    let contract = parts.next()?.to_string();
+    let entrypoint = parts.next()?.to_string();
+    let cpu: u64 = parts.next()?.parse().ok()?;
+    let mem: u64 = parts.next()?.parse().ok()?;
+    Some((contract, entrypoint, cpu, mem))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
+#[allow(dead_code)]
+fn format_budget_report(rows: &BTreeMap<String, (u64, u64)>) -> String {
+    let mut out = String::new();
+    for (key, (cpu, mem)) in rows {
+        let _ = writeln!(out, "{key}: cpu={cpu} mem={mem}");
+    }
+    out
+}
+
+#[test]
     fn operator_help_flag_is_detected() {
         assert!(maybe_print_operator_help(&["--help".to_string()]));
         assert!(maybe_print_operator_help(&["-h".to_string()]));
@@ -284,10 +405,40 @@ mod tests {
         assert!(!maybe_print_operator_help(&["backstop".to_string()]));
     }
 
-    #[test]
+#[allow(dead_code)]
+fn budget_json(rows: &BTreeMap<String, (u64, u64)>) -> Value {
+    let mut map = Map::new();
+    for (key, (cpu, mem)) in rows {
+        map.insert(key.clone(), json!({ "cpu": cpu, "mem": mem }));
+    }
+    Value::Object(map)
+}
+    }
+    Value::Object(map)
+}
+
+#[test]
     fn operator_usage_is_plain_text() {
         let usage = operator::usage();
         assert!(!usage.is_empty());
         assert!(!usage.contains('\u{1b}'), "usage must not contain ANSI escapes");
     }
+
+#[allow(dead_code)]
+fn run_cargo(args: &[&str]) -> Result<String, String> {
+    let output = Command::new("cargo")
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run cargo: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+#[allow(dead_code)]
+fn operator_error_to_string(err: OperatorError) -> String {
+    err.to_string()
 }
