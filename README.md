@@ -232,3 +232,6 @@ We welcome contributors — see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and our [
 
 <!-- handsoff-issue-669 -->
 - #669: `grants::rate_limit` lets a window boundary slip through when timestamps are equal
+
+<!-- handsoff-issue-720 -->
+- #720: `scripts/deploy.py` accepts a network name that is not in `deployments/`
