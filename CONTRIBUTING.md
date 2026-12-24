@@ -1,74 +1,25 @@
-# Contributing to Refract Contracts
+# Contributing
 
-Thanks for your interest in improving Refract! This repo holds the Soroban
-contracts, so contributions here touch protocol-critical code — we keep the bar
-high, but we'll help you get there.
+Thanks for your interest in contributing! This guide covers the local development loop and the expectations for pull requests.
 
-## Ground rules
+## Getting started
 
-- Be respectful. We follow the [Code of Conduct](./CODE_OF_CONDUCT.md).
-- Discuss non-trivial changes in an issue **before** opening a PR.
-- Every behavioural change needs a test.
-- Security-sensitive findings go to the process in [`SECURITY.md`](./SECURITY.md), **not** a public issue.
+1. Fork the repository and clone your fork.
+2. Install the Rust toolchain (stable) and `cargo`.
+3. Run the test suite:
 
-## Getting set up
-
-```bash
-rustup target add wasm32-unknown-unknown
-cargo test          # quick local loop; should pass on a clean checkout
+```
+cargo test
 ```
 
-## Development workflow
+`cargo test` should pass on a clean checkout. If a test depends on a generated fixture that is not committed, the test will skip with a message pointing at the relevant `README.md` describing how to regenerate it.
 
-1. Fork and create a branch: `git checkout -b feat/short-description`.
-2. Make your change, with tests alongside it (see `*/src/test.rs`).
-3. Run the full local gate — CI runs exactly this:
-   ```bash
-   cargo fmt --all --check
-   cargo clippy --all-targets -- -D warnings
-   cargo test --all
-   cargo build --target wasm32-unknown-unknown --release
-   ```
-   `cargo test` is the quick loop while iterating; `cargo test --all` is the
-   real CI gate and must pass before you open a PR. The clippy invocation above
-   matches the lints configured in `clippy.toml`.
-4. When adding or updating dependencies, run the supply-chain and license checks locally:
-   ```bash
-   cargo install cargo-deny cargo-audit
-   cargo deny check
-   python3 scripts/audit.py
-   ```
-   `cargo deny check` reads `deny.toml`, which enforces our MIT-compatible
-   license allow-list, crates.io-only source policy, yanked-crate ban, and
-   wildcard-version ban across the entire workspace (including `backstop`,
-   `bounty`, `grants`, and `treasury`). `audit.toml` tracks any time-bounded
-   RustSec advisory exceptions (enforced by `scripts/audit.py`).
-5. Open a PR against `main` and fill in the template at
-   [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md).
+## Snapshot harness fixture
 
-## Coding standards
+The `snapshot_harness` crate loads a ledger fixture from `snapshot_harness/fixtures/`. If the fixture is missing, `cargo test -p snapshot_harness` will report the missing path and point you at `snapshot_harness/fixtures/README.md`, which documents the exact command to regenerate it.
 
-- Code is `#![no_std]`; **never** introduce floating-point arithmetic. Use 1e7
-  fixed-point integers (`i128`) consistently.
-- Prefer typed `#[contracterror]` returns over `panic!` for recoverable errors
-  on the pool's public surface. (The registry/oracle currently panic on
-  misuse — converging these is a welcome contribution.)
-- Authorize every state-changing entrypoint with `require_auth()` and verify the
-  authorized principal.
-- Emit an event for every state transition.
-- Keep storage keys in the `DataKey` enum; document the value type in a comment.
+## Pull requests
 
-## What we'd love help with
-
-See the issue tracker and [`ROADMAP`](https://github.com/refract-protocol) for
-open items. Good first contributions:
-
-- Property/fuzz tests for premium and share-price math.
-- Converting registry/oracle `panic!`s to typed errors.
-- Wiring `RefractPool.buy_policy` to call `RefractPolicyRegistry.register_policy`.
-- An `expire_policy` sweep that frees coverage from lapsed policies.
-
-## Commit & PR conventions
-
-- Use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `test:`, `docs:`, `refactor:`, `chore:`.
-- Keep PRs focused and reasonably small. Reference the issue they close.
+- Keep changes focused and scoped to the issue being addressed.
+- Include `Closes #<issue_id>` in the PR description.
+- Make sure `cargo test --all` passes before requesting review.

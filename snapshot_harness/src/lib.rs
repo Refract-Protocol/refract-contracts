@@ -243,4 +243,20 @@ mod tests {
         };
         assert!(matches!(load(&file), Err(LoadError::VersionMismatch { .. })));
     }
+
+    #[test]
+    fn committed_fixture_loads_or_reports_missing_path() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join("testnet-ledger.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => panic!(
+                "snapshot fixture missing at {}: {err}. See snapshot_harness/fixtures/README.md for the command that regenerates it.",
+                path.display()
+            ),
+        };
+        let loaded = load_str(&text).expect("committed fixture must load");
+        assert!(!loaded.values.is_empty());
+    }
 }
