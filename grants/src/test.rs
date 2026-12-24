@@ -829,3 +829,145 @@ fn escrow_equals_sum_of_positions_under_random_sequences() {
         }
     }
 }
+
+// ─── Issue #781: duplicate reviewer vote must be rejected ────────────────────
+
+#[cfg(test)]
+mod contract_duplicate_vote_tests {
+    use crate::contract::{
+        GrantsError, RefractGrants, RefractGrantsClient,
+    };
+    use soroban_sdk::{
+        testutils::Address as _,
+        token::{Client as TokenClient, StellarAssetClient},
+        Address, Env, String as SorobanString, Vec as SorobanVec,
+    };
+
+    fn setup(env: &Env) -> (Address, Address, Address, RefractGrantsClient) {
+        let governance = Address::generate(env);
+        let recipient = Address::generate(env);
+        let reviewer = Address::generate(env);
+        let sac = env.register_stellar_asset_contract_v2(governance.clone());
+        let token_addr = sac.address();
+        let cid = env.register_contract(None, RefractGrants);
+        let client = RefractGrantsClient::new(env, &cid);
+        client.initialize(&governance, &token_addr);
+        client.allow_recipient(&governance, &recipient);
+        let minter = StellarAssetClient::new(env, &token_addr);
+        let token = TokenClient::new(env, &token_addr);
+        minter.mint(&governance, &10_000i128);
+        token.transfer(&governance, &cid, &10_000i128);
+        (governance, recipient, reviewer, client)
+    }
+
+    fn milestones(env: &Env, amounts: &[i128]) -> SorobanVec<i128> {
+        let mut v = SorobanVec::new(env);
+        for &a in amounts { v.push_back(a); }
+        v
+    }
+
+    /// A reviewer's second vote on the same proposal must be rejected and the
+    /// quorum tally must remain unchanged (#781).
+    #[test]
+    fn duplicate_vote_is_rejected_and_tally_unchanged() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (gov, recipient, reviewer, client) = setup(&env);
+
+        let gid = client.create_grant(
+            &gov, &recipient,
+            &SorobanString::from_str(&env, "test grant"),
+            &100i128,
+            &milestones(&env, &[100]),
+        );
+
+        client.register_reviewer(&gov, &reviewer);
+        client.assign_reviewer(&gov, &gid, &reviewer);
+
+        // First vote goes through.
+        client.submit_review(&reviewer, &gid, &80u32, &true);
+        let tally = client.approval_count(&gid);
+        assert!(tally > 0);
+
+        // Second vote from the same reviewer must fail.
+        let second = client.try_submit_review(&reviewer, &gid, &90u32, &true);
+        assert_eq!(second, Err(Ok(GrantsError::ReviewAlreadySubmitted)));
+
+        // Tally must be unchanged — no double-counting.
+        assert_eq!(client.approval_count(&gid), tally);
+    }
+}
+
+#[cfg(test)]
+mod contract_description_tests {
+    use crate::contract::{GrantsError, RefractGrants, RefractGrantsClient};
+    use soroban_sdk::{
+        testutils::Address as _,
+        token::{Client as TokenClient, StellarAssetClient},
+        Address, Env, String as SorobanString, Vec as SorobanVec,
+    };
+
+    fn setup(env: &Env) -> (Address, Address, RefractGrantsClient) {
+        let governance = Address::generate(env);
+        let recipient = Address::generate(env);
+        let sac = env.register_stellar_asset_contract_v2(governance.clone());
+        let token_addr = sac.address();
+        let cid = env.register_contract(None, RefractGrants);
+        let client = RefractGrantsClient::new(env, &cid);
+        client.initialize(&governance, &token_addr);
+        client.allow_recipient(&governance, &recipient);
+        // Mint and deposit enough tokens for creates.
+        let minter = StellarAssetClient::new(env, &token_addr);
+        let token = TokenClient::new(env, &token_addr);
+        minter.mint(&governance, &10_000i128);
+        token.transfer(&governance, &cid, &10_000i128);
+        (governance, recipient, client)
+    }
+
+    fn milestones(env: &Env, amounts: &[i128]) -> SorobanVec<i128> {
+        let mut v = SorobanVec::new(env);
+        for &a in amounts {
+            v.push_back(a);
+        }
+        v
+    }
+
+    /// An empty description must be rejected before any state is written (#780).
+    #[test]
+    fn create_grant_rejects_empty_description() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (gov, recipient, client) = setup(&env);
+
+        // Empty string is rejected.
+        let res = client.try_create_grant(
+            &gov,
+            &recipient,
+            &SorobanString::from_str(&env, ""),
+            &100i128,
+            &milestones(&env, &[100]),
+        );
+        assert_eq!(res, Err(Ok(GrantsError::EmptyDescription)));
+
+        // Confirm no grant record was stored.
+        assert!(client.get_grant(&0).is_none());
+    }
+
+    /// A non-empty description must be accepted as before.
+    #[test]
+    fn create_grant_accepts_non_empty_description() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (gov, recipient, client) = setup(&env);
+
+        let id = client.create_grant(
+            &gov,
+            &recipient,
+            &SorobanString::from_str(&env, "Fund new feature development"),
+            &100i128,
+            &milestones(&env, &[100]),
+        );
+        assert_eq!(id, 0);
+        assert!(client.get_grant(&id).is_some());
+    }
+}

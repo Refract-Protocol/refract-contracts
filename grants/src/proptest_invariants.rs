@@ -70,7 +70,7 @@ mod tests {
                         let mut milestones = SorobanVec::new(&env);
                         milestones.push_back(amount);
                         if let Ok(Ok(id)) = client.try_create_grant(
-                            &governance, &recipient, &amount, &milestones,
+                            &governance, &recipient, &soroban_sdk::String::from_str(&env, "test grant"), &amount, &milestones,
                         ) {
                             grant_ids.push(id);
                         }
@@ -114,7 +114,7 @@ mod tests {
             // Create and confirm a grant before pausing.
             let mut milestones = SorobanVec::new(&env);
             milestones.push_back(amount);
-            let gid = client.create_grant(&governance, &recipient, &amount, &milestones);
+            let gid = client.create_grant(&governance, &recipient, &soroban_sdk::String::from_str(&env, "test grant"), &amount, &milestones);
             client.confirm_milestone(&governance, &gid, &0u32);
 
             // Pause.
@@ -124,7 +124,7 @@ mod tests {
             // create_grant blocked.
             let mut m2 = SorobanVec::new(&env);
             m2.push_back(amount);
-            let cr = client.try_create_grant(&governance, &recipient, &amount, &m2);
+            let cr = client.try_create_grant(&governance, &recipient, &soroban_sdk::String::from_str(&env, "test grant"), &amount, &m2);
             prop_assert!(
                 matches!(cr, Ok(Err(GrantsError::Paused))),
                 "create_grant must be blocked while paused, got {cr:?}"
@@ -151,7 +151,7 @@ mod tests {
             prop_assert!(!client.is_paused());
             let mut m3 = SorobanVec::new(&env);
             m3.push_back(amount);
-            let after = client.try_create_grant(&governance, &recipient, &amount, &m3);
+            let after = client.try_create_grant(&governance, &recipient, &soroban_sdk::String::from_str(&env, "test grant"), &amount, &m3);
             prop_assert!(
                 after.is_ok() && after.unwrap().is_ok(),
                 "create_grant must succeed after unpause"

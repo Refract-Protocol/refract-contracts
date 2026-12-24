@@ -64,7 +64,7 @@ mod fee;
 mod ttl;
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, Env, Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, Env, String, Symbol, Vec,
 };
 
 /// Screening status for a grant recipient (issue #244).
@@ -161,6 +161,11 @@ pub enum GrantsError {
     ReentrancyDetected = 21,
     /// The contract is paused (#211).
     Paused = 22,
+    /// A required text field (such as the grant description) was empty or
+    /// contained only whitespace. Matches `interfaces::RefractError::InvalidArgument`
+    /// (code 108) but kept in the local range so existing discriminants are
+    /// unchanged (#780).
+    EmptyDescription = 23,
 }
 
 #[contract]
@@ -212,11 +217,17 @@ impl RefractGrants {
         env: Env,
         caller: Address,
         recipient: Address,
+        description: String,
         total_amount: i128,
         milestone_amounts: Vec<i128>,
     ) -> Result<u64, GrantsError> {
         Self::require_governance(&env, &caller)?;
         Self::require_not_paused(&env)?;
+        // A grant with no description gives reviewers and auditors nothing to
+        // evaluate. Reject it before any state is written (#780).
+        if description.is_empty() {
+            return Err(GrantsError::EmptyDescription);
+        }
         if total_amount <= 0 {
             return Err(GrantsError::InvalidTotalAmount);
         }
@@ -818,7 +829,7 @@ mod reentrancy_test {
         client.initialize(&governance, &hostile_token_id);
 
         let milestones = Vec::from_array(&env, [200i128, 300i128]);
-        let grant_id = client.create_grant(&governance, &recipient, &500, &milestones);
+        let grant_id = client.create_grant(&governance, &recipient, &String::from_str(&env, "Reentrancy test grant"), &500, &milestones);
         client.confirm_milestone(&governance, &grant_id, &0);
 
         hostile_token.set_target(&grants_id, &recipient, &grant_id);

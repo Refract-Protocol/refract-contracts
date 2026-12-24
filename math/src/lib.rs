@@ -278,6 +278,21 @@ pub fn checked_mul(a: i128, b: i128) -> Result<i128, MathError> {
     a.checked_mul(b).ok_or(MathError::Overflow)
 }
 
+/// Checked integer division for non-negative `i128` values.
+///
+/// Returns `floor(a / b)`. Returns [`MathError::DivisionByZero`] when `b == 0`
+/// instead of returning 0, so callers that rely on this to guard their
+/// arithmetic never silently produce a wrong result.
+pub fn checked_div(a: i128, b: i128) -> Result<i128, MathError> {
+    if a < 0 || b < 0 {
+        return Err(MathError::Negative);
+    }
+    if b == 0 {
+        return Err(MathError::DivisionByZero);
+    }
+    Ok(a / b)
+}
+
 /// Non-panicking saturating addition on `i128`.
 pub fn saturating_add(a: i128, b: i128) -> i128 {
     a.saturating_add(b)
