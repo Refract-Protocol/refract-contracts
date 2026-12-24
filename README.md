@@ -241,3 +241,6 @@ We welcome contributors — see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and our [
 
 <!-- handsoff-issue-709 -->
 - #709: `pool::pricing` returns a quote for a deposit of zero tokens
+
+<!-- handsoff-issue-693 -->
+- #693: SPEC.md still describes the pre-consolidation storage layout
