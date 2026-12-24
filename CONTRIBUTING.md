@@ -21,7 +21,7 @@ cargo test
 3. Run the full local gate — CI runs exactly this:
    ```bash
    cargo fmt --all --check
-   cargo clippy --all-targets -- -D warnings
+   cargo clippy --all-targets --all-features -- -D warnings
    cargo test --all
    cargo build --target wasm32-unknown-unknown --release
    ```

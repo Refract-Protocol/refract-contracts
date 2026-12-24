@@ -161,6 +161,49 @@ def invoke_bump(keeper, contract, extend_to):
     return parse_bump_response(proc)
 
 
+def load_snapshot(path):
+    """Load the ledger snapshot once and return ``(entries, mtime)``.
+
+    The snapshot is a JSON mapping of contract name to a list of TTL entries
+    (or a list of ``{"contract": ..., "entries": [...]}`` records). The
+    returned ``mtime`` is used to detect changes between ticks so the keeper
+    can reload incrementally instead of re-parsing on every tick.
+    """
+    if path is None:
+        return {}, None
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return {}, None
+    with path.open("rb") as snapshot_file:
+        data = json.load(snapshot_file)
+    entries = {}
+    if isinstance(data, dict):
+        for name, value in data.items():
+            if isinstance(value, dict) and "entries" in value:
+                entries[name] = list(value["entries"])
+            elif isinstance(value, list):
+                entries[name] = list(value)
+    elif isinstance(data, list):
+        for record in data:
+            if isinstance(record, dict) and "contract" in record:
+                entries[record["contract"]] = list(record.get("entries", []))
+    return entries, stat.st_mtime
+
+
+def refresh_snapshot(path, entries, mtime):
+    """Reload the snapshot only when the file's mtime has changed."""
+    if path is None:
+        return entries, mtime
+    try:
+        current = path.stat().st_mtime
+    except FileNotFoundError:
+        return entries, mtime
+    if mtime is None or current != mtime:
+        return load_snapshot(path)
+    return entries, mtime
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description="Refract contract TTL keeper")
     parser.add_argument("action", choices=("status", "bump"))
@@ -175,11 +218,18 @@ def main(argv):
         threshold = int(keeper["threshold"])
         extend_to = int(keeper["extend_to"])
         rpc_url = keeper["rpc_url"]
+        snapshot_path = keeper.get("snapshot_path")
+        if snapshot_path is not None:
+            snapshot_path = Path(snapshot_path)
+        snapshot_entries, snapshot_mtime = load_snapshot(snapshot_path)
         report = []
         failed = False
         first_tick = True
         for contract in config.get("contracts", []):
             try:
+                snapshot_entries, snapshot_mtime = refresh_snapshot(
+                    snapshot_path, snapshot_entries, snapshot_mtime
+                )
                 result = query_contract_ttl(rpc_url, contract)
                 first_tick = False
                 needs_bump = (
@@ -218,35 +268,25 @@ def main(argv):
                     return 1
                 tick = len(report) + 1
                 print(
-                    f"tick {tick}: RPC unreachable ({rpc_url}): {error}",
-                    file=sys.stderr,
+                    f"tick {tick}: RPC unreachable ({rpc_url}): {error}"
                 )
                 failed = True
-                print(
-                    f"ttl_keeper: {contract.get('name', 'unknown')}: RPC endpoint "
-                    f"{keeper['rpc_url']} failed: {error}",
-                    file=sys.stderr,
+                report.append(
+                    {
+                        "contract": contract["name"],
+                        "configured": bool(contract.get("id")),
+                        "remaining_ttl": None,
+                        "needs_bump": False,
+                        "action": "error",
+                        "status": "rpc_unreachable",
+                    }
                 )
-                report.append({"contract": contract.get("name", "unknown"), "error": str(error)})
-            except Exception as error:
-                first_tick = False
-                failed = True
-                if args.action == "bump":
-                    log_bump_result(
-                        contract.get("name", "unknown"), "-", "failure", str(error)
-                    )
-                report.append({"contract": contract.get("name", "unknown"), "error": str(error)})
-        print(
-            json.dumps(
-                {"action": args.action, "threshold": threshold, "results": report},
-                sort_keys=True,
-            )
-        )
+        print(json.dumps(report, indent=2))
         return 1 if failed else 0
-    except Exception as error:
-        print(json.dumps({"error": str(error)}), file=sys.stderr)
+    except (OSError, KeyError, ValueError, RuntimeError) as error:
+        print(str(error), file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    sys.exit(main(sys.argv[1:]))
