@@ -153,17 +153,23 @@ def load_policy(today):
 
 
 def validate_deny_policy():
-    """Validate `deny.toml` policy structure, workspace crate coverage, and run `cargo deny` if installed."""
+    """Validate `deny.toml` policy structure, workspace crate coverage, and run `cargo deny` if installed.
+
+    Returns ``(errors, exit_status)`` where ``exit_status`` is an integer
+    exit code (0 = OK, >0 = failure) for the ``cargo deny`` sub-process, or
+    ``None`` when ``cargo-deny`` is not installed.
+    """
     errors = []
+    deny_exit_status = None
     if not os.path.exists(DENY_FILE):
-        return ["deny.toml is missing"]
+        return ["deny.toml is missing"], deny_exit_status
     try:
         with open(DENY_FILE, "rb") as f:
             deny = tomllib.load(f)
         with open(CARGO_TOML, "rb") as f:
             ws = tomllib.load(f)
     except (OSError, tomllib.TOMLDecodeError) as e:
-        return [f"cannot read deny.toml or Cargo.toml: {e}"]
+        return [f"cannot read deny.toml or Cargo.toml: {e}"], deny_exit_status
 
     members = set(ws.get("workspace", {}).get("members", []))
     excludes = set(ws.get("workspace", {}).get("exclude", []))
@@ -181,25 +187,30 @@ def validate_deny_policy():
 
     if shutil.which("cargo-deny") is not None:
         res = run(["cargo", "deny", "--workspace", "check", "advisories", "licenses", "bans", "sources"])
+        deny_exit_status = res.returncode
         if res.returncode != 0:
             errors.append(f"`cargo deny --workspace check` failed:\n{res.stderr or res.stdout}")
-    return errors
+    return errors, deny_exit_status
 
 
 def cargo_audit():
+    """Run ``cargo audit --json`` and return ``(report, exit_code)``.
+
+    ``cargo audit`` exits 1 both when it finds vulnerabilities and when it
+    breaks (e.g. the advisory DB fetch failed).  A parsable report with the
+    expected keys is how we tell the two apart.  The exit code is returned so
+    callers can record it in the check status table.
+    """
     if shutil.which("cargo-audit") is None:
         raise ToolingError("`cargo-audit` is not installed (run `cargo install cargo-audit --locked`); nothing was audited")
     res = run(["cargo", "audit", "--json"])
-    # cargo audit exits 1 both when it finds vulnerabilities and when it
-    # breaks (e.g. the advisory DB fetch failed). A parsable report with
-    # the expected keys is how we tell the two apart.
     try:
         report = json.loads(res.stdout)
         report["vulnerabilities"]["list"]
         report["warnings"]
     except (json.JSONDecodeError, KeyError, TypeError) as e:
         raise ToolingError(f"cargo audit produced no usable report ({e}):\n{res.stderr}") from e
-    return report
+    return report, res.returncode
 
 
 def findings(report, scope):
@@ -238,14 +249,22 @@ def main():
         active, policy_errors = timed("load_policy", timings, load_policy, today)
     except (OSError, tomllib.TOMLDecodeError) as e:
         gh("error", f"cannot read audit.toml: {e}")
-        return finish(1)
-    policy_errors.extend(timed("validate_deny_policy", timings, validate_deny_policy))
+return 1
+    deny_errors, deny_exit_status = validate_deny_policy()
+    policy_errors.extend(deny_errors)
     try:
-        scope = timed("classify", timings, classify)
-        report = timed("cargo_audit", timings, cargo_audit)
+scope = timed("classify", timings, classify)
+        report, audit_exit_status = timed("cargo_audit", timings, cargo_audit)
     except ToolingError as e:
         gh("error", f"tooling failure, advisory status unknown: {e}")
         return finish(2)
+
+    # Build a per-check status table so the summary can surface exit codes.
+    check_statuses = [
+        {"check": "cargo audit", "exit_status": audit_exit_status},
+    ]
+    if deny_exit_status is not None:
+        check_statuses.append({"check": "cargo deny", "exit_status": deny_exit_status})
 
     rows = findings(report, scope)
     matched = set()
@@ -268,10 +287,20 @@ def main():
             r["status"] = "warning"
             gh("warning", label)
 
+    # A check that exits non-zero but produced no findings of its own is an
+    # error (it may have crashed or been misconfigured) and must not be
+    # silently skipped.
+    for cs in check_statuses:
+        if cs["exit_status"] is not None and cs["exit_status"] != 0:
+            if not rows and not policy_errors:
+                fail = True
+                gh("error", f"{cs['check']} exited {cs['exit_status']} with no findings reported; "
+                            "check the tool output for a crash or misconfiguration")
+
     for acc_id in sorted(set(active) - matched):
         gh("warning", f"audit.toml {acc_id} no longer matches any finding; remove it")
 
-    write_summary(report, rows, policy_errors, sorted(set(active) - matched), today)
+    write_summary(report, rows, policy_errors, sorted(set(active) - matched), today, check_statuses)
     if fail:
         return finish(1)
     db = report.get("database") or {}
@@ -286,7 +315,7 @@ def main():
     return finish(0)
 
 
-def write_summary(report, rows, policy_errors, stale, today):
+def write_summary(report, rows, policy_errors, stale, today, check_statuses=None):
     db = report.get("database", {})
     lock = report.get("lockfile", {})
     lines = [
@@ -297,6 +326,13 @@ def write_summary(report, rows, policy_errors, stale, today):
         f"(updated {db.get('last-updated', '?')}) · run on {today}",
         "",
     ]
+    if check_statuses:
+        lines += ["#### Check exit statuses", "", "| Check | Exit status |", "|---|---|"]
+        for cs in check_statuses:
+            status_cell = str(cs["exit_status"]) if cs["exit_status"] is not None else "not run"
+            flag = " ❌" if cs["exit_status"] not in (None, 0) else ""
+            lines.append(f"| `{cs['check']}` | {status_cell}{flag} |")
+        lines.append("")
     for title, sc in (
         ("Runtime: compiled into the deployed wasm", "runtime"),
         ("Build-time: proc-macros / build scripts", "build"),
