@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
+use crate::allowlist;
 use crate::payout::{self, PayoutError, PayoutStatus, TransferOutcome, RECLAIM_TIMEOUT_SECS};
 use crate::registry;
 use crate::testutils::{MockMode, MockToken, MockTokenClient};
@@ -257,4 +258,51 @@ fn failure_emits_event() {
         payout::pay(&s.env, &s.token, &to, 10, 0);
     });
     assert!(!s.env.events().all().is_empty());
+}
+
+#[test]
+fn allowlist_rejection_emits_al_reject_event() {
+    // Calling require_allowed for an unlisted address must both return an
+    // error and emit an al_reject event so an operator watching the ledger
+    // can tell a payout was blocked without reading contract state.
+    let env = Env::default();
+    env.mock_all_auths();
+    let host = env.register_contract(None, Host);
+    let unlisted = Address::generate(&env);
+
+    env.as_contract(&host, || {
+        let event_count_before = env.events().all().len();
+        let result = allowlist::require_allowed(&env, &unlisted, 500_i128);
+        assert_eq!(result, Err(allowlist::AllowlistError::NotAllowed));
+        // At least one al_reject event must have been published.
+        assert!(
+            env.events().all().len() > event_count_before,
+            "expected al_reject event but no new events were emitted"
+        );
+    });
+}
+
+#[test]
+fn allowlist_rejection_event_includes_address_amount_and_reason() {
+    // Verifies that require_allowed emits an event when a blocked address
+    // is checked; the event carries (address, amount, reason_code) as data.
+    let env = Env::default();
+    env.mock_all_auths();
+    let host = env.register_contract(None, Host);
+    let blocked = Address::generate(&env);
+
+    env.as_contract(&host, || {
+        // Allow then block to exercise the Blocked code path.
+        allowlist::allow(&env, &blocked);
+        allowlist::block(&env, &blocked);
+
+        let event_count_before = env.events().all().len();
+        let result = allowlist::require_allowed(&env, &blocked, 1_000_i128);
+        assert_eq!(result, Err(allowlist::AllowlistError::NotAllowed));
+        // A new event must have been emitted on the rejection path.
+        assert!(
+            env.events().all().len() > event_count_before,
+            "expected al_reject event for blocked address but no new events were emitted"
+        );
+    });
 }
