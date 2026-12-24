@@ -69,7 +69,7 @@ macro_rules! impl_access_control {
                 env: soroban_sdk::Env,
                 role: $crate::Role,
                 account: soroban_sdk::Address,
-            ) -> bool {
+            ) -> Result<bool, $crate::RefractError> {
                 $crate::access::has_role(&env, role, &account)
             }
 
