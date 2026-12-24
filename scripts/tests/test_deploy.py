@@ -40,8 +40,8 @@ class FakeStellar:
     def fetch_wasm_sha256(self, _cid):
         return None
 
-    def deploy(self, _wasm, _salt):
-        return CID
+    def deploy(self, _wasm, _salt, _name="?"):
+        return CID, "txhash123abc"
 
     def invoke(self, *_args, **_kwargs):
         return subprocess.CompletedProcess([], 0, stdout="", stderr="")
@@ -117,8 +117,13 @@ class DeployReportingTest(unittest.TestCase):
             print("VERIFIED")
 
         stdout = self.run_deploy(verify)
-        self.assertLess(stdout.index("VERIFIED"), stdout.index("deployed alpha "))
-        self.assertIn(f"deployed alpha contract_id={CID} network=local", stdout)
+        self.assertLess(stdout.index("VERIFIED"), stdout.index("network=local"))
+        self.assertIn(f"network=local", stdout)
+        self.assertIn(f"contract_id={CID}", stdout)
+        self.assertIn(f"tx_hash=txhash123abc", stdout)
+        # None of the success lines should carry an error field.
+        lines = stdout.splitlines()
+        self.assertFalse(any(l.startswith("error=") for l in lines))
 
     def test_failed_verification_never_prints_success_line(self):
         def verify(_args, _cfg):
@@ -131,7 +136,7 @@ class DeployReportingTest(unittest.TestCase):
                 stack.enter_context(p)
             with contextlib.redirect_stdout(stdout), self.assertRaises(SystemExit):
                 deploy.cmd_deploy(self.args, self.cfg)
-        self.assertNotIn("deployed alpha", stdout.getvalue())
+        self.assertNotIn("network=local", stdout.getvalue())
 
 
 if __name__ == "__main__":

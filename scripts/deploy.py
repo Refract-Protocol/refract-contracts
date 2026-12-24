@@ -231,16 +231,19 @@ class Stellar:
                 return None
             return hashlib.sha256(out.read_bytes()).hexdigest()
 
-    def deploy(self, wasm: Path, salt: bytes, name: str = "?") -> str:
-        out = self.run("contract", "deploy", "--wasm", str(wasm), "--salt", salt.hex(),
-                       "--source", self.source, *self.net).stdout.strip()
+    def deploy(self, wasm: Path, salt: bytes, name: str = "?") -> tuple[str, str]:
+        """Deploy a contract and return ``(contract_id, tx_hash)``."""
+        proc = self.run("contract", "deploy", "--wasm", str(wasm), "--salt", salt.hex(),
+                        "--source", self.source, *self.net)
+        out = proc.stdout.strip()
         line = out.splitlines()[-1] if out else ""
         try:
             strkey_decode(line)
         except Exception:
             die(f"{name}: could not parse a contract id from deploy output: {line!r} "
                 f"(raw output: {out!r})")
-        return line
+        tx_hash = _extract_tx_hash(out) or "-"
+        return line, tx_hash
 
     def invoke(self, contract_id: str, fn: str, args: dict, send: bool = True,
                check: bool = True) -> subprocess.CompletedProcess:
@@ -250,6 +253,50 @@ class Stellar:
         return self.run("contract", "invoke", "--id", contract_id, "--source", self.source,
                         *self.net, *([] if send else ["--send=no"]), "--", fn, *argv,
                         check=check)
+
+
+def _extract_tx_hash(text: str) -> str | None:
+    """Try to pull a transaction hash out of CLI output.
+
+    The Stellar CLI sometimes prints a bare hex hash on its own line, or
+    embeds it in a JSON object as ``transaction_hash`` / ``tx_hash`` /
+    ``hash``.  Return the first match found, or ``None``.
+    """
+    import re
+    for line in text.splitlines():
+        line = line.strip()
+        try:
+            data = json.loads(line)
+            if isinstance(data, dict):
+                for key in ("transaction_hash", "tx_hash", "hash", "id"):
+                    if data.get(key):
+                        return str(data[key])
+        except (json.JSONDecodeError, TypeError):
+            pass
+    match = re.search(r"\b([0-9a-fA-F]{64})\b", text)
+    if match:
+        return match.group(1)
+    return None
+
+
+def _print_deploy_result(
+    name: str, network: str, contract_id: str, tx_hash: str, error: str | None = None
+) -> None:
+    """Print the per-contract deploy summary on separate lines.
+
+    On success ``error`` is ``None``; on failure it carries the diagnostic
+    message so an operator can identify what went wrong from the terminal
+    output alone without re-reading the ledger.
+    """
+    if error is None:
+        print(f"network={network}")
+        print(f"contract_id={contract_id}")
+        print(f"tx_hash={tx_hash}")
+    else:
+        print(f"network={network}")
+        print(f"contract_id={contract_id}")
+        print(f"tx_hash={tx_hash}")
+        print(f"error={error}")
 
 
 def already_initialized(stderr: str) -> bool:
@@ -353,10 +400,13 @@ def cmd_deploy(args, cfg: dict) -> None:
             wasm = wasm_dir / wasm_file
             actual = hashlib.sha256(wasm.read_bytes()).hexdigest()
             if actual != expected:
+                _print_deploy_result(name, args.network, cid, "-",
+                                     f"sha256 mismatch: local {actual} != manifest {expected}")
                 die(f"{name}: {wasm} sha256 {actual} != manifest {expected}")
+log(f"deploying {name} …")
             log(f"submitting deploy: network={args.network} contract={name} address={cid}")
             try:
-                got = cli.deploy(wasm, salt_for(name), name)
+                got, tx_hash = cli.deploy(wasm, salt_for(name), name)
             except SystemExit:
                 log(
                     f"deploy failed: network={args.network} contract={name} address={cid}",
@@ -364,14 +414,19 @@ def cmd_deploy(args, cfg: dict) -> None:
                 )
                 raise
             if got != cid:
+                _print_deploy_result(name, args.network, cid, tx_hash,
+                                     f"deployed at {got}, expected {cid}")
                 die(f"{name}: deployed at {got}, expected {cid}")
             on_chain = expected
             log(f"{name}: {cid}", "ok")
         else:
+            tx_hash = "-"
             log(f"{name}: already deployed at {cid}", "ok")
         if on_chain != expected:
+            _print_deploy_result(name, args.network, cid, tx_hash,
+                                 f"on-chain wasm {on_chain} != manifest {expected}; refusing to configure")
             die(f"{name}: on-chain wasm {on_chain} != manifest {expected}; refusing to configure")
-        entry.update({"contract_id": cid, "wasm_sha256": expected})
+        entry.update({"contract_id": cid, "wasm_sha256": expected, "tx_hash": tx_hash})
         save_registry(args.network, reg)
 
     # 2. Initialise once.
@@ -406,12 +461,12 @@ def cmd_deploy(args, cfg: dict) -> None:
     cmd_verify(args, cfg)
     # Only report success once the registry is saved *and* verification has
     # passed; cmd_verify exits non-zero on any mismatch.
-    for name in sorted(selected(cfg), key=lambda c: c["name"]):
-        print(
-            f"deployed {name['name']} contract_id={ids[name['name']]} "
-            f"network={args.network}",
-            flush=True,
-        )
+    for c in sorted(selected(cfg), key=lambda c: c["name"]):
+        name = c["name"]
+        entry = reg["contracts"].get(name, {})
+        contract_id = entry.get("contract_id", ids.get(name, "-"))
+        tx_hash = entry.get("tx_hash", "-")
+        _print_deploy_result(name, args.network, contract_id, tx_hash)
 
 
 def _norm(v) -> str:
