@@ -229,3 +229,6 @@ We welcome contributors — see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and our [
 
 <!-- handsoff-issue-785 -->
 - #785: Make `cargo xtask` print a list of available subcommands when run with no arguments
+
+<!-- handsoff-issue-789 -->
+- #789: `scripts/contract_state.py` should print a short usage line when called with no subcommand

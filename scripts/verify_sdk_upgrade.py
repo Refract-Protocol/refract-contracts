@@ -53,6 +53,14 @@ def check_sdk_version():
             manifest = f.read()
         with open("Cargo.lock", "r", encoding="utf-8") as f:
             lock = f.read()
+    except FileNotFoundError as e:
+        missing = e.filename or "Cargo.toml / Cargo.lock"
+        print(
+            f"Error: expected SDK version file '{missing}' was not found. "
+            "Generate it by running `cargo generate-lockfile` (or `cargo build`) "
+            "from the repository root; see CONTRIBUTING.md for details."
+        )
+        return False
     except OSError:
         return True
     want = re.search(r'^soroban-sdk\s*=\s*(?:\{\s*version\s*=\s*)?"=?\^?([\d.]+)"', manifest, re.M)
