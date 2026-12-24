@@ -235,3 +235,6 @@ We welcome contributors — see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and our [
 
 <!-- handsoff-issue-720 -->
 - #720: `scripts/deploy.py` accepts a network name that is not in `deployments/`
+
+<!-- handsoff-issue-686 -->
+- #686: `pool::pricing` recomputes the curve parameters on every quote
