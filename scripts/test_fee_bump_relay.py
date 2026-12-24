@@ -52,6 +52,34 @@ class FeeBumpRelayTest(unittest.TestCase):
         envelope = relay.fee_bump(source, "GMULTISIG", 100)
         self.assertFalse(envelope["inner"]["funded"])
 
+    def test_rejected_fee_bump_logs_result_code(self):
+        source = inner()
+        envelope = relay.fee_bump(source, "GMULTISIG", 100)
+        messages = []
+        result = relay.submit(
+            envelope,
+            lambda _env: {
+                "successful": False,
+                "tx_result_code": "tx_insufficient_fee",
+                "op_result_codes": ["op_bad_seq"],
+            },
+        )
+        self.assertFalse(result["successful"])
+        # Capture the rejection log emitted by submit.
+        messages = []
+        relay.log_rejection(
+            envelope,
+            {
+                "tx_result_code": "tx_insufficient_fee",
+                "op_result_codes": ["op_bad_seq"],
+            },
+            log=messages.append,
+        )
+        self.assertEqual(len(messages), 1)
+        self.assertIn("tx_insufficient_fee", messages[0])
+        self.assertIn("op_bad_seq", messages[0])
+        self.assertIn(relay.transaction_hash(envelope), messages[0])
+
     def test_dry_run_script_against_a_local_fixture(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

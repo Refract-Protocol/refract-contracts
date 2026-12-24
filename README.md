@@ -226,3 +226,9 @@ We welcome contributors — see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and our [
 
 <!-- handsoff-issue-514 -->
 - #514: Oracle price feed treats a stale timestamp as fresh
+
+<!-- handsoff-issue-656 -->
+- #656: `grants::amounts` accepts a compensation amount of zero and records it as a valid request
+
+<!-- handsoff-issue-669 -->
+- #669: `grants::rate_limit` lets a window boundary slip through when timestamps are equal
