@@ -141,6 +141,13 @@ def log_bump_result(key, tx_hash, status, reason=None):
     print(line, file=sys.stderr, flush=True)
 
 
+def keys_below_threshold(contract, result, threshold):
+    """Return the ttl_keys whose remaining TTL is below ``threshold``."""
+    keys = contract.get("ttl_keys", [])
+    entries = result.get("entries", [])
+    return [k for k, remaining in zip(keys, entries) if remaining < threshold]
+
+
 def invoke_bump(keeper, contract, extend_to):
     template = contract.get("bump_command", [])
     if not template:
@@ -192,6 +199,9 @@ def main(argv):
         report = []
         failed = False
         first_tick = True
+        scanned = 0
+        extended = 0
+        skipped = 0
         for contract in config.get("contracts", []):
             try:
                 result = query_contract_ttl(rpc_url, contract)
@@ -202,6 +212,8 @@ def main(argv):
                 )
                 result["needs_bump"] = needs_bump
                 result["action"] = "noop"
+                if result["configured"]:
+                    scanned += 1
                 if needs_bump and args.action == "bump":
                     if args.dry_run:
                         result["would_extend"] = keys_below_threshold(
@@ -210,6 +222,7 @@ def main(argv):
                         result["action"] = "dry_run_bump"
                         result["status"] = "dry_run"
                         log_bump_result(contract["name"], "-", "dry_run")
+                        extended += 1
                     else:
                         tx_hash, success, reason = invoke_bump(
                             keeper, contract, extend_to
@@ -225,6 +238,11 @@ def main(argv):
                         )
                         if not success:
                             failed = True
+                        else:
+                            extended += 1
+                else:
+                    if result["configured"]:
+                        skipped += 1
                 report.append(result)
             except RPCUnreachableError as error:
                 if first_tick:
@@ -256,6 +274,17 @@ def main(argv):
                 sort_keys=True,
             )
         )
+        print(
+            f"tick summary: scanned={scanned} extended={extended} skipped={skipped}",
+            file=sys.stderr,
+        )
+        if scanned == 0:
+            print(
+                "ttl_keeper: zero entries scanned; check that contracts in config "
+                "have id and ttl_keys set (this usually means a misconfigured ledger path)",
+                file=sys.stderr,
+            )
+            return 1
         return 1 if failed else 0
     except Exception as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
