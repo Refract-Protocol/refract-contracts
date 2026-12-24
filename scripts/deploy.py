@@ -516,6 +516,37 @@ def cmd_verify(args, cfg: dict) -> None:
     log(f"{len(reg['contracts'])} contracts verified against {registry_path(args.network).name}", "ok")
 
 
+def _available_networks() -> list[str]:
+    """Return the network names with a deployments/<name>.json file, sorted."""
+    return sorted(
+        p.stem for p in DEPLOYMENTS_DIR.glob("*.json") if p.stem != "config"
+    )
+
+
+def _validate_network(network: str) -> None:
+    """Exit with a clear error when *network* has no deployments file.
+
+    Issue #759: fail fast so contributors get a useful message instead of a
+    confusing traceback when they typo the network name.
+    """
+    path = registry_path(network)
+    if not path.exists():
+        available = _available_networks()
+        if available:
+            names = ", ".join(available)
+            die(
+                f"no deployment file found for network {network!r} "
+                f"(deployments/{network}.json does not exist).\n"
+                f"  Available networks: {names}"
+            )
+        else:
+            die(
+                f"no deployment file found for network {network!r} "
+                f"(deployments/{network}.json does not exist) and no other "
+                f"network files were found in {DEPLOYMENTS_DIR}."
+            )
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=["plan", "deploy", "verify"])
@@ -527,6 +558,8 @@ def main() -> None:
     p.add_argument("--native-sac", help="plan only: native asset contract id")
     p.add_argument("--only", help="comma-separated subset of contracts to act on")
     args = p.parse_args()
+    # Issue #759: validate the network name before doing any work.
+    _validate_network(args.network)
     cfg = select(load_config(), args.only)
     {"plan": cmd_plan, "deploy": cmd_deploy, "verify": cmd_verify}[args.command](args, cfg)
 
