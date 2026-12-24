@@ -28,6 +28,8 @@ deployments.local.json
 .vscode/*
 !.vscode/extensions.json
 
+# Test snapshots
+**/test_snapshots/
 # Misc
 *.orig
 *.bak

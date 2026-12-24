@@ -1,3 +1,11 @@
+use refract_interfaces::errors::BountyError;
+use soroban_sdk::{Address, Env};
+
+use crate::disclosure;
+
+/// Attach evidence to a disclosure. Internally submits the disclosure record.
+pub fn submit_evidence(env: &Env, reporter: Address, deadline: u64) -> Result<u64, BountyError> {
+    disclosure::submit_disclosure(env, reporter, deadline)
 //! Content-addressed evidence manifests for bounty reports.
 //!
 //! The reporter commits the hash, media type and size of each evidence file.

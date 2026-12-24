@@ -2,6 +2,8 @@
 name = "refract-bounty"
 version = "0.1.0"
 edition = "2021"
+
+[lib]
 description = "RefractBountyEscrow — governance-controlled bug bounty with recipient allowlist (issue #244)"
 license = "MIT"
 
@@ -11,6 +13,10 @@ crate-type = ["lib", "cdylib"]
 
 [dependencies]
 soroban-sdk = { workspace = true }
+refract-interfaces = { path = "../interfaces" }
+
+[dev-dependencies]
+soroban-sdk = { version = "21.0.0", features = ["testutils", "alloc"] }
 refract-math = { path = "../math" }
 
 [dev-dependencies]

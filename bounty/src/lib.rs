@@ -1,5 +1,9 @@
 #![no_std]
 
+pub mod contract;
+pub mod disclosure;
+pub mod evidence;
+pub mod storage;
 //! # RefractBountyEscrow
 //!
 //! Governance-controlled bug bounty escrow.

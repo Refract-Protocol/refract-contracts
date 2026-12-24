@@ -1,3 +1,6 @@
+#![no_std]
+
+pub mod errors;
 //! # refract-interfaces
 //!
 //! The single source of truth for how Refract contracts talk to each other:
