@@ -8,6 +8,7 @@ import re
 import struct
 import subprocess
 import sys
+import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -141,6 +142,15 @@ def log_bump_result(key, tx_hash, status, reason=None):
     print(line, file=sys.stderr, flush=True)
 
 
+def log_bump_warning(key, attempt, max_retries, reason):
+    """Emit a warning line for a failed bump attempt that will be retried."""
+    line = (
+        f"level=warning key={key} attempt={attempt}/{max_retries} "
+        f"status=retry reason={json.dumps(str(reason))}"
+    )
+    print(line, file=sys.stderr, flush=True)
+
+
 def invoke_bump(keeper, contract, extend_to):
     template = contract.get("bump_command", [])
     if not template:
@@ -222,10 +232,27 @@ def main(argv):
         if snapshot_path is not None:
             snapshot_path = Path(snapshot_path)
         snapshot_entries, snapshot_mtime = load_snapshot(snapshot_path)
+        max_retries = int(keeper.get("max_retries", 3))
+        backoff_seconds = float(keeper.get("backoff_seconds", 5))
         report = []
         failed = False
         first_tick = True
+        retry_state = {}
+        skipped = set()
         for contract in config.get("contracts", []):
+            name = contract["name"]
+            if name in skipped:
+                report.append(
+                    {
+                        "contract": name,
+                        "configured": True,
+                        "remaining_ttl": None,
+                        "needs_bump": False,
+                        "action": "skipped",
+                        "status": "skipped",
+                    }
+                )
+                continue
             try:
                 snapshot_entries, snapshot_mtime = refresh_snapshot(
                     snapshot_path, snapshot_entries, snapshot_mtime
@@ -245,21 +272,41 @@ def main(argv):
                         )
                         result["action"] = "dry_run_bump"
                         result["status"] = "dry_run"
-                        log_bump_result(contract["name"], "-", "dry_run")
+                        log_bump_result(name, "-", "dry_run")
                     else:
+                        attempts = retry_state.get(name, 0)
                         tx_hash, success, reason = invoke_bump(
                             keeper, contract, extend_to
                         )
-                        result["status"] = "success" if success else "failure"
-                        result["tx_hash"] = tx_hash
-                        result["action"] = "bumped" if success else "failed"
-                        log_bump_result(
-                            contract["name"],
-                            tx_hash,
-                            result["status"],
-                            reason,
-                        )
-                        if not success:
+                        if success:
+                            retry_state.pop(name, None)
+                            result["status"] = "success"
+                            result["tx_hash"] = tx_hash
+                            result["action"] = "bumped"
+                            log_bump_result(name, tx_hash, "success", reason)
+                        else:
+                            attempts += 1
+                            retry_state[name] = attempts
+                            result["status"] = "failure"
+                            result["tx_hash"] = tx_hash
+                            result["action"] = "failed"
+                            log_bump_result(name, tx_hash, "failure", reason)
+                            if attempts >= max_retries:
+                                skipped.add(name)
+                                result["action"] = "skipped"
+                                result["status"] = "skipped"
+                                print(
+                                    f"level=warning key={name} status=skipped "
+                                    f"reason={json.dumps('retry cap reached')}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                            else:
+                                log_bump_warning(
+                                    name, attempts, max_retries, reason
+                                )
+                                if backoff_seconds > 0:
+                                    time.sleep(backoff_seconds * attempts)
                             failed = True
                 report.append(result)
             except RPCUnreachableError as error:
@@ -271,21 +318,31 @@ def main(argv):
                     f"tick {tick}: RPC unreachable ({rpc_url}): {error}"
                 )
                 failed = True
-                report.append(
+report.append(
                     {
                         "contract": contract["name"],
                         "configured": bool(contract.get("id")),
                         "remaining_ttl": None,
                         "needs_bump": False,
-                        "action": "error",
-                        "status": "rpc_unreachable",
+                        "action": "rpc_unreachable",
+                        "status": "failure",
                     }
                 )
         print(json.dumps(report, indent=2))
         return 1 if failed else 0
-    except (OSError, KeyError, ValueError, RuntimeError) as error:
-        print(str(error), file=sys.stderr)
+except (OSError, KeyError, ValueError, RuntimeError) as error:
+        print(f"ttl_keeper: {error}", file=sys.stderr)
         return 1
+
+
+def keys_below_threshold(contract, result, threshold):
+    entries = result.get("entries", [])
+    keys = contract.get("ttl_keys", [])
+    return [
+        key
+        for key, remaining in zip(keys, entries)
+        if remaining < threshold
+    ]
 
 
 if __name__ == "__main__":

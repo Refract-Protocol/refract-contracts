@@ -247,3 +247,6 @@ We welcome contributors — see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and our [
 
 <!-- handsoff-issue-717 -->
 - #717: `cargo xtask` has no discoverable entry point for new contributors
+
+<!-- handsoff-issue-674 -->
+- #674: `oracle` price feed swallows the stale-timestamp error and returns the last value

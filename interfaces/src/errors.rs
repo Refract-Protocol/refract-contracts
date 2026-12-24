@@ -71,6 +71,9 @@ pub enum RefractError {
     AlreadyRegistered = 115,
     /// The appeal window for a decision has closed; the decision is final.
     AppealWindowClosed = 116,
+    /// The recipient was rejected by the allowlist check (not on the
+    /// allowlist, or the allowlist is disabled).
+    RecipientNotAllowed = 116,
 }
 
 impl RefractError {
@@ -97,6 +100,7 @@ impl RefractError {
         RefractError::InvalidState,
         RefractError::AlreadyRegistered,
         RefractError::AppealWindowClosed,
+        RefractError::RecipientNotAllowed,
     ];
 
     /// The stable `u32` code carried by a revert.
@@ -167,6 +171,7 @@ mod test {
             (RefractError::InvalidState, 114),
             (RefractError::AlreadyRegistered, 115),
             (RefractError::AppealWindowClosed, 116),
+            (RefractError::RecipientNotAllowed, 116),
         ];
         for (err, code) in expected {
             assert_eq!(err.code(), code);
@@ -208,12 +213,11 @@ RefractError::InvalidState
             ),
             RefractError::InsufficientFunds
         );
-        assert_eq!(
-RefractError::from_invoke_result(
+assert_eq!(
+            RefractError::from_invoke_result(
                 Err(InvokeError::Contract(4)),
                 RefractError::InvalidState
             ),
-            RefractError::from_invoke_result(Err(InvokeError::Abort), RefractError::InvalidState),
             RefractError::InvalidState
         );
         assert_eq!(
