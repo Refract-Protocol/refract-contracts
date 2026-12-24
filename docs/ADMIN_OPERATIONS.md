@@ -20,3 +20,16 @@ one-line description matching the operations documented above:
 - `rescue` — rescue live excess tokens to the governance recipient.
 - `batch` — submit a bounded batch of administrative operations.
 - `schedule` — create, execute, or cancel a recurring treasury schedule.
+
+## Deployment
+
+Deploy with the current `scripts/deploy.py` invocation:
+
+```bash
+python3 scripts/deploy.py --config deployments/config.json
+```
+
+The `--config` value points at the deployment configuration file; the
+configuration values it supplies (such as the network and contract settings)
+come from `deployments/config.json`. Run `python3 scripts/deploy.py --help` to
+confirm the accepted flags before deploying.

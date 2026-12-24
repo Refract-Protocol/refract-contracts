@@ -8,6 +8,14 @@ Thanks for your interest in contributing! This guide covers the local developmen
 2. Install the Rust toolchain (stable) and `cargo`.
 3. Run the test suite:
 
+## Getting set up
+
+```bash
+rustup target add wasm32-unknown-unknown
+# Snapshot tests require the fixture at snapshot_harness/fixtures/testnet-ledger.json;
+# see snapshot_harness/fixtures/README.md for how it is produced.
+cargo test          # quick local loop; should pass on a clean checkout
+```
 ```
 cargo test
 ```

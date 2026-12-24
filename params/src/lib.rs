@@ -33,6 +33,12 @@
 //! All values are `i128`. Basis-point rates (bps) are stored as integers
 //! (e.g. `500` = 5%). Fixed-point USDC amounts use the Stellar 1e7 convention
 //! (e.g. `10_000_000` = 1 USDC). Boolean flags use `0` = false, `1` = true.
+//!
+//! ## Bounds
+//!
+//! The enforced min/max for each well-known key is defined by `in_bounds`
+//! below. `docs/PARAM_REGISTRY.md` mirrors these limits; this file is the
+//! source of truth — update the doc whenever the bounds here change.
 
 #![no_std]
 

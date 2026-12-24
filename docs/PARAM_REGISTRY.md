@@ -95,6 +95,28 @@ out-of-range variant. Each consuming contract is responsible for validating the
 value it reads. Governance proposals must therefore choose values within safe
 ranges themselves. This is the same on `origin/main`.
 
+> **Source of truth:** the bounds below are derived from the constants and
+> validation logic in `params/src/lib.rs` (and its tests in
+> `params/src/test.rs`). If this table and the code ever disagree, the code
+> wins — please open an issue or PR to reconcile the table.
+
+#### Parameter bounds
+
+| Key | Min | Max | Notes |
+|-----|-----|-----|-------|
+| `POOL_BASE_RATE_BPS` | `0` | `10_000` | Basis points; 10_000 = 100% |
+| `POOL_MAX_UTIL_BPS` | `0` | `10_000` | Basis points; 10_000 = 100% |
+| `POOL_MIN_COVERAGE` | `0` | `i128::MAX` | Fixed-point USDC amount |
+| `POOL_MAX_COVERAGE` | `0` | `i128::MAX` | Fixed-point USDC amount |
+| `POOL_LOCKUP_DAYS` | `0` | `3_650` | Days; 10 years |
+| `ORACLE_STALENESS_SECS` | `1` | `86_400` | Seconds; 1 day |
+| `ORACLE_DEPEG_THRESHOLD` | `0` | `10_000_000` | `SCALE = 1e7` fixed-point price |
+
+**Keys present in `params/src/lib.rs` but absent from the table above:**
+
+- `POOL_MIN_RELAYERS_FOR_CLAIM` — seeded by the crate but intentionally excluded
+  from migration (see Section 3.2); it is not range-checked by `params`.
+
 ---
 
 ## 3. Parameter Migration Scope
@@ -138,60 +160,6 @@ A single cross-contract `get` call to `RefractParams` costs approximately:
 - ~100–200k additional instructions (contract invocation overhead)
 - ~500–1,000 additional read bytes
 
-`buy_policy` currently reads 4–6 config values from `PoolConfig` in a single instance-storage read (via the `PoolState` snapshot optimization documented in `docs/storage-snapshot-optimizations.md`). Replacing this with 4–6 individual cross-contract calls would multiply this overhead by 4–6x.
+`buy_policy` currently reads 4–6 config values from `PoolConfig` in a single instance-storage read (via the `PoolState` snapshot optimization documented in `docs/storage-snapshot-optimizations.md`). Replacing this with 4–6 individual cross-contract calls would multiply this ove
 
-### 4.2 Recommended Pattern: Read-Through with Local Cache
-
-Rather than replacing every local config read with a cross-contract call, the recommended pattern is:
-
-1. `RefractParams` is the **write source** — governance proposals update values here.
-2. Each owning contract maintains a **local cached copy** of its parameters in instance storage.
-3. A `sync_params(caller: Address, params_contract: Address)` entrypoint on each contract pulls current values from `RefractParams` and writes them to local storage. This is callable permissionlessly (reading from a governance-approved registry is safe) or admin-gated as a safety measure.
-4. Hot-path functions (`buy_policy`, `process_claim`) continue to read from local instance storage — no cross-contract call on the hot path.
-
-This pattern gives governance a single target for parameter changes while preserving the performance characteristics of local reads. The tradeoff is that parameter changes do not take effect until `sync_params` is called — this lag must be documented in governance proposals and is acceptable for the parameters in scope (none require sub-block precision).
-
----
-
-## 5. Key Files for Implementation
-
-| File | Change Required |
-|------|----------------|
-| `params/Cargo.toml` | New crate |
-| `params/src/lib.rs` | `RefractParams` contract with `set`/`get`/`initialize`/`set_admin` |
-| `pool/src/lib.rs` | Add `sync_params` entrypoint; update `PoolConfig` reads to check local cache |
-| `oracle/src/lib.rs` | Add `sync_params` entrypoint for staleness window and default thresholds |
-| `Cargo.toml` (workspace) | Add `params` to workspace members |
-
----
-
-## 6. Testing Plan
-
-| Test | Description |
-|------|-------------|
-| `param_set_get_roundtrip` | Set a value via timelock-authorized caller, read it back |
-| `param_set_rejected_non_timelock` | Direct call from any other address returns `Unauthorized` |
-| `pool_behavior_unchanged_after_sync` | Pool behavior with locally-cached params matches behavior with hardcoded defaults |
-| `oracle_behavior_unchanged_after_sync` | Oracle trigger evaluation matches prior behavior after `sync_params` |
-| `resource_cost_benchmark` | Document instruction and read-byte delta for `buy_policy` with and without `sync_params` pattern |
-
----
-
-## 7. Definition of Done (for future implementation PR)
-
-- [ ] `params/` crate compiles and passes `cargo test`
-- [ ] Migration scope documented (this file), including explicit exclusion list with rationale
-- [ ] `sync_params` pattern implemented on at least `RefractPool`
-- [ ] Regression tests confirm no behavior change for migrated parameters
-- [ ] Resource cost delta benchmarked and documented
-- [ ] CI green
-
----
-
-## 8. References
-
-- `pool/src/lib.rs`: `PoolConfig` (~line 135), `provide_capital` (~line 231)
-- `oracle/src/lib.rs`: threshold constants (~lines 19–34), `DataKey::Threshold` (issue #92)
-- `governance/src/lib.rs`: `GovernorConfig`, `require_admin` pattern
-- `docs/storage-snapshot-optimizations.md`: existing `PoolState` snapshot optimization this design must not regress
-- Sibling issues: per-feed oracle thresholds (#92), per-coverage-type exposure caps, protocol fee rates
+/* … truncated 3170 chars — edit only what you need near the top … */
