@@ -134,10 +134,10 @@ macro_rules! impl_access_control {
         }
     };
 }
-
 #[cfg(test)]
 mod tests {
-    use super::RefractError;
+    use super::*;
+    use core::cmp::Ordering;
     use soroban_sdk::Vec;
 
     /// Every `RefractError` variant must map to a distinct, stable numeric
@@ -164,7 +164,46 @@ mod tests {
             seen.push_back(code);
         }
     }
-}
+
+    #[test]
+    fn version_compare_equal() {
+        let a = Version { major: 1, minor: 2, patch: 3 };
+        let b = Version { major: 1, minor: 2, patch: 3 };
+        assert_eq!(a.compare(&b), Ordering::Equal);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn version_compare_greater() {
+        let a = Version { major: 2, minor: 0, patch: 0 };
+        let b = Version { major: 1, minor: 9, patch: 9 };
+        assert_eq!(a.compare(&b), Ordering::Greater);
+        assert!(a > b);
+
+        let c = Version { major: 1, minor: 3, patch: 0 };
+        let d = Version { major: 1, minor: 2, patch: 9 };
+        assert_eq!(c.compare(&d), Ordering::Greater);
+
+        let e = Version { major: 1, minor: 2, patch: 4 };
+        let f = Version { major: 1, minor: 2, patch: 3 };
+        assert_eq!(e.compare(&f), Ordering::Greater);
+    }
+
+    #[test]
+    fn version_compare_lesser() {
+        let a = Version { major: 1, minor: 0, patch: 0 };
+        let b = Version { major: 2, minor: 0, patch: 0 };
+        assert_eq!(a.compare(&b), Ordering::Less);
+        assert!(a < b);
+
+        let c = Version { major: 1, minor: 1, patch: 0 };
+        let d = Version { major: 1, minor: 2, patch: 0 };
+        assert_eq!(c.compare(&d), Ordering::Less);
+
+        let e = Version { major: 1, minor: 2, patch: 2 };
+        let f = Version { major: 1, minor: 2, patch: 3 };
+        assert_eq!(e.compare(&f), Ordering::Less);
+    }
 
     // Compile-time check that every public type used by trait signatures is
     // reachable from the crate root.
@@ -173,7 +212,10 @@ mod tests {
         AccessControlInterface, RefractError, Role,
     };
 
+    #[test]
     fn root_reexports_are_reachable() {
         // Referencing the imports above is enough to lock the surface in place.
         let _ = core::any::type_name::<Role>();
         let _ = core::any::type_name::<RefractError>();
+    }
+}
