@@ -37,6 +37,7 @@ that an infrastructure flake doesn't look like an advisory.
 import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -51,10 +52,16 @@ FAILING_SCOPES = ("runtime", "build")
 REQUIRED_FIELDS = ("id", "crate", "justification", "expires")
 MAX_ACCEPTANCE_DAYS = 90
 GOVERNANCE_CRATES = ("backstop", "bounty", "grants", "treasury")
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 class ToolingError(Exception):
     pass
+
+
+def strip_ansi(text):
+    """Remove ANSI colour/escape sequences so output is plain text."""
+    return ANSI_ESCAPE.sub("", text)
 
 
 def gh(level, msg):

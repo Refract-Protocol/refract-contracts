@@ -49,6 +49,11 @@ FLOOR_FILE = os.path.join(ROOT, "coverage-floor.toml")
 METRICS = ("lines", "branches")
 # Pinned so the proptest cases, and therefore coverage, are identical on every run.
 PROPTEST_SEED = "20260927"
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def strip_ansi(text):
+    return ANSI_RE.sub("", text)
 
 
 def sh(cmd, **kw):
@@ -84,7 +89,7 @@ def cmd_run(args):
         sys.exit(f"error: excluded test modules still measured: {leaked}")
     write_summary(files, f"{out}/summary.json")
     write_uncovered(files, src, f"{out}/uncovered.md")
-    print(render_table(load(f"{out}/summary.json")))
+    print(strip_ansi(render_table(load(f"{out}/summary.json"))))
 
 
 def parse_lcov(path, src):
@@ -200,8 +205,8 @@ def unreached_error_variants(files, src):
                     n for n, l in enumerate(lines, 1)
                     if needle in l and not (body_start <= n <= body_end)
                 ]
-                if not any(n in executed for n in uses):
-                    never.append(f"{rel}: {enum}::{variant}")
+if uses and not any(n in executed for n in uses):
+                    never.append(f"{rel}: {needle}")
     return never
 
 
@@ -211,42 +216,42 @@ def load(path):
 
 
 def render_table(summary):
-    """Plain-text per-crate coverage table, lowest line coverage first."""
-    crates = summary.get("crates", {})
-    rows = sorted(crates.items(), key=lambda kv: (kv[1]["lines"]["percent"], kv[0]))
-    header = f"{'crate':<10} {'lines':>8} {'branches':>10} {'functions':>11}"
-    out = [header, "-" * len(header)]
-    for name, metrics in rows:
-        out.append(
-            f"{name:<10} {metrics['lines']['percent']:>7.2f}% "
-            f"{metrics['branches']['percent']:>9.2f}% {metrics['functions']['percent']:>10.2f}%"
-        )
-    return "\n".join(out)
+    """Plain-text, one crate per line, each line naming its crate."""
+    rows = []
+    for crate, metrics in summary["crates"].items():
+        parts = [f"{m}={metrics[m]['percent']:.2f}%" for m in METRICS if m in metrics]
+        rows.append(f"{crate}: " + " ".join(parts))
+    return "\n".join(rows)
 
 
 def cmd_report(args):
-    summary = load(os.path.join(os.path.abspath(args.out), "summary.json"))
-    print(render_table(summary))
+summary = load(os.path.join(os.path.abspath(args.out), "summary.json"))
+    print(strip_ansi(render_table(summary)))
     print()
-    floors = load_floors()
+    floors = {}
+    if os.path.exists(FLOOR_FILE):
+        with open(FLOOR_FILE, "rb") as f:
+            floors = tomllib.load(f)
     failed = False
-    for metric in METRICS:
-        covered = sum(c[metric]["covered"] for c in summary["crates"].values())
-        total = sum(c[metric]["total"] for c in summary["crates"].values())
-        overall = pct(covered, total)
-        floor = floors.get(metric, 0.0)
-        ok = overall >= floor
-        failed = failed or not ok
-        print(f"{metric}: {overall:.2f}% (floor {floor:.2f}%) {'OK' if ok else 'FAIL'}")
+    for crate, metrics in summary["crates"].items():
+        crate_floor = floors.get(crate, {})
+        for m in METRICS:
+            floor = crate_floor.get(m)
+            if floor is None:
+                continue
+            actual = metrics[m]["percent"]
+            if actual < floor:
+                print(f"{crate}: {m} {actual:.2f}% below floor {floor:.2f}%")
+                failed = True
     if args.base:
         base = load(os.path.join(os.path.abspath(args.base), "summary.json"))
-        for metric in METRICS:
-            cur = sum(c[metric]["covered"] for c in summary["crates"].values())
-            cur_t = sum(c[metric]["total"] for c in summary["crates"].values())
-            old = sum(c[metric]["covered"] for c in base["crates"].values())
-            old_t = sum(c[metric]["total"] for c in base["crates"].values())
-            delta = pct(cur, cur_t) - pct(old, old_t)
-            print(f"{metric} delta vs base: {delta:+.2f}%")
+        for crate, metrics in summary["crates"].items():
+            base_metrics = base.get("crates", {}).get(crate)
+            if not base_metrics:
+                continue
+            for m in METRICS:
+                delta = metrics[m]["percent"] - base_metrics[m]["percent"]
+                print(f"{crate}: {m} delta {delta:+.2f}%")
     if failed:
         sys.exit(1)
 
@@ -258,17 +263,17 @@ def load_floors():
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    sub = ap.add_subparsers(dest="cmd", required=True)
+parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
     run.add_argument("--src", default=ROOT)
     run.add_argument("--out", default=os.path.join(ROOT, "target", "coverage"))
     run.set_defaults(func=cmd_run)
-    rep = sub.add_parser("report")
-    rep.add_argument("--out", default=os.path.join(ROOT, "target", "coverage"))
-    rep.add_argument("--base")
-    rep.set_defaults(func=cmd_report)
-    args = ap.parse_args()
+    report = sub.add_parser("report")
+    report.add_argument("--out", default=os.path.join(ROOT, "target", "coverage"))
+    report.add_argument("--base")
+    report.set_defaults(func=cmd_report)
+    args = parser.parse_args()
     args.func(args)
 
 

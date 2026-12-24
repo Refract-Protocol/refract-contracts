@@ -26,6 +26,11 @@ This repository holds the three on-chain contracts that make up Refract's settle
 
 All amounts use **1e7 fixed-point** (the Stellar USDC convention). The contracts are `#![no_std]` and never touch floating point.
 
+## Documentation
+
+- [`docs/SHARED_FEE.md`](./docs/SHARED_FEE.md) — reference for the `shared::fee` helpers (arguments and return units)
+- [`docs/accounting-and-guardians.md`](./docs/accounting-and-guardians.md) — accounting and guardian model
+
 ## Prerequisites
 
 - [Rust](https://rustup.rs/) (stable) with the `wasm32-unknown-unknown` target:
