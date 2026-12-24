@@ -11,7 +11,8 @@ Exit-code contract:
   0 — no findings; all scanned contract logic satisfies Soroban safety
       invariants.
   1 — at least one finding was reported, or the fixture verification step
-      failed.  CI must treat exit code 1 as a gate failure.
+      failed, or one or more contract files could not be read.  CI must treat
+      exit code 1 as a gate failure.
 """
 
 import os
@@ -112,6 +113,7 @@ def main() -> int:
     crates = ["pool", "policy", "oracle", "backstop", "bounty", "treasury"]
     total_violations = 0
     parse_failures = 0
+    unreadable_files = []
 
     for crate in crates:
         src_dir = os.path.join(crate, "src")
@@ -119,7 +121,12 @@ def main() -> int:
             for file in files:
                 if file.endswith(".rs") and "test" not in file:
                     path = os.path.join(root, file)
-                    violations = scan_file_or_report_error(path)
+try:
+                        violations = scan_file_or_report_error(path)
+                    except OSError as exc:
+                        unreadable_files.append((path, exc))
+                        print(f"  [ERROR] {path}: could not be read ({exc})")
+                        continue
                     if violations is None:
                         parse_failures += 1
                         continue
@@ -132,6 +139,11 @@ def main() -> int:
                         print(f"  [OK] {path}: clean (0 footguns)")
 
     print(f"\nStatic analysis complete. Total unresolved violations: {total_violations}")
+if unreadable_files:
+        print(f"CI Gate Failed: {len(unreadable_files)} contract file(s) could not be read:")
+        for path, exc in unreadable_files:
+            print(f"  - {path}: {exc}")
+        return 1
     if parse_failures:
         print(f"{parse_failures} file(s) failed to parse; see stderr for paths.", file=sys.stderr)
     if total_violations > 0 or parse_failures > 0:
