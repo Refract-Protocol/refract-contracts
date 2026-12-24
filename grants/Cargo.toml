@@ -18,7 +18,7 @@ refract-interfaces = { path = "../interfaces" }
 
 [dev-dependencies]
 soroban-sdk = { version = "21.0.0", features = ["testutils", "alloc"] }
-sha2 = "0.10"
+sha2 = { version = "0.10", default-features = false }
 refract-math = { path = "../math" }
 
 [dev-dependencies]

@@ -40,6 +40,27 @@ pub fn proposal_submission_error(contract_id: &str, error: &dyn std::fmt::Displa
     )
 }
 
+impl GovernanceProposal {
+    /// Submit this proposal via `submitter`, which receives the serialised
+    /// proposal JSON and must return the proposal ID assigned by the chain on
+    /// success, or an error string on failure.
+    ///
+    /// Returns the proposal ID on success so the caller can log it.
+    pub fn submit<F>(&self, submitter: F) -> Result<String, String>
+    where
+        F: FnOnce(&str) -> Result<String, String>,
+    {
+        let payload = serde_json::to_string(self)
+            .map_err(|e| format!("failed to serialise proposal `{}`: {e}", self.title))?;
+        submitter(&payload).map_err(|e| {
+            format!(
+                "proposal `{}` submission to timelock `{}` failed: {e}",
+                self.title, self.target_timelock
+            )
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

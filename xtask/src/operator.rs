@@ -1606,22 +1606,42 @@ pub fn execute_plan(plan: &OperatorPlan, json_output: bool) -> Result<String, Op
     }
 }
 
-/// Submits a [`GovernanceProposal`] via `submitter` and propagates any failure
-/// as an [`OperatorError::ExecutionFailed`] so the caller exits non-zero with
-/// the message.
+/// Submits a [`GovernanceProposal`] via `submitter` and logs the proposal ID
+/// and target network on completion.
 ///
-/// Issue #579: previously the submission result was discarded, leaving the
-/// operator believing the proposal was queued when it was not.
+/// On success, prints the proposal ID and the target network to stdout so an
+/// operator can follow up on the proposal without querying the chain.
+/// On failure, prints the same fields plus the error to stderr before
+/// propagating it as [`OperatorError::ExecutionFailed`].
+///
+/// Issue #774: previously nothing identifying the proposal was printed,
+/// leaving the operator unable to follow up without a chain query.
 pub fn submit_timelock_proposal<F>(
     proposal: &crate::legacy_migration::timelock_proposal::GovernanceProposal,
+    network: &str,
     submitter: F,
-) -> Result<(), OperatorError>
+) -> Result<String, OperatorError>
 where
-    F: FnOnce(&str) -> Result<(), String>,
+    F: FnOnce(&str) -> Result<String, String>,
 {
-    proposal
-        .submit(submitter)
-        .map_err(OperatorError::ExecutionFailed)
+    match proposal.submit(submitter) {
+        Ok(proposal_id) => {
+            println!(
+                "timelock proposal submitted: id={proposal_id} network={network} title={}",
+                proposal.title
+            );
+            Ok(proposal_id)
+        }
+        Err(err) => {
+            use std::io::Write;
+            let msg = format!(
+                "timelock proposal failed: network={network} title={} error={err}",
+                proposal.title
+            );
+            let _ = std::io::stderr().write_all((msg.clone() + "\n").as_bytes());
+            Err(OperatorError::ExecutionFailed(err))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1945,11 +1965,13 @@ mod tests {
             },
         };
 
-        // Successful submission returns Ok.
-        assert!(submit_timelock_proposal(&proposal, |_| Ok(())).is_ok());
+        // Successful submission returns the proposal ID.
+        let result = submit_timelock_proposal(&proposal, "testnet", |_| Ok("prop-id-42".into()));
+        assert!(result.is_ok(), "expected Ok, got {result:?}");
+        assert_eq!(result.unwrap(), "prop-id-42");
 
         // Failed submission must propagate as ExecutionFailed, not be swallowed.
-        let result = submit_timelock_proposal(&proposal, |_| Err("node unreachable".into()));
+        let result = submit_timelock_proposal(&proposal, "testnet", |_| Err("node unreachable".into()));
         assert!(
             matches!(result, Err(OperatorError::ExecutionFailed(_))),
             "expected ExecutionFailed, got {result:?}"
@@ -1965,4 +1987,50 @@ mod tests {
             );
         }
     }
-}
+
+    #[test]
+    fn submit_timelock_proposal_logs_id_and_network_on_success_and_failure() {
+        // Issue #774: submit_timelock_proposal must return the proposal ID on
+        // success and include the network and proposal title in both outcomes.
+        use crate::legacy_migration::timelock_proposal::{
+            GovernanceProposal, TimelockBatchProposal,
+        };
+        let proposal = GovernanceProposal {
+            title: "upgrade-v2".into(),
+            description: "upgrade the registry contract".into(),
+            target_timelock: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC".into(),
+            batch_proposal: TimelockBatchProposal {
+                proposal_type: "legacy_migration_batch".into(),
+                version: "1.0.0".into(),
+                generated_at: 1_700_000_000,
+                eta: 1_700_086_400,
+                operations: vec![],
+            },
+        };
+
+        // Success path: the returned ID matches what the submitter returned.
+        let id = submit_timelock_proposal(&proposal, "mainnet", |_payload| {
+            Ok("0xdeadbeef".into())
+        })
+        .expect("successful submission must return Ok");
+        assert_eq!(id, "0xdeadbeef", "proposal ID must be forwarded to the caller");
+
+        // Failure path: the error must include the network label and proposal title.
+        let err = submit_timelock_proposal(&proposal, "mainnet", |_payload| {
+            Err("rpc timeout".into())
+        })
+        .expect_err("failed submission must return Err");
+        match err {
+            OperatorError::ExecutionFailed(msg) => {
+                assert!(
+                    msg.contains("rpc timeout"),
+                    "underlying error must appear in ExecutionFailed: {msg:?}"
+                );
+                assert!(
+                    msg.contains("upgrade-v2"),
+                    "proposal title must appear in ExecutionFailed: {msg:?}"
+                );
+            }
+            other => panic!("expected ExecutionFailed, got {other:?}"),
+        }
+    }

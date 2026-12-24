@@ -17,6 +17,8 @@ use alloc::vec::Vec;
 use soroban_sdk::{contracterror, contracttype, Address};
 
 mod contract;
+pub mod audit;
+pub mod lifecycle_state;
 pub mod scoring;
 
 pub use contract::{

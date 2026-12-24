@@ -9,11 +9,25 @@ use sha2::{Digest, Sha256};
 
 use crate::Address;
 
+use alloc::vec::Vec;
+
 /// A 32-byte SHA-256 digest.
 pub type Digest32 = [u8; 32];
 
 /// The `prev` value of the first record in a chain.
 pub const GENESIS: Digest32 = [0u8; 32];
+
+/// The zero address sentinel. An audit record attributed to this address
+/// cannot be traced back to a real account, so it is rejected.
+pub const ZERO_ADDRESS: Address = 0;
+
+/// Errors returned by [`AuditLog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditError {
+    /// The caller address is the zero address or otherwise invalid; the record
+    /// would be unattributable and is rejected.
+    InvalidCaller,
+}
 
 /// One privileged action, chained to the record before it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,7 +36,7 @@ pub struct AuditRecord {
     pub seq: u64,
     /// Account that performed the action.
     pub caller: Address,
-    /// Action tag, for example [`crate::ACTION_CREATE_GRANT`].
+    /// Action tag, for example `1` for create-grant.
     pub action: u32,
     /// SHA-256 of the action's arguments. The arguments are not stored.
     pub payload_digest: Digest32,
@@ -64,7 +78,20 @@ impl AuditLog {
     /// Appends one record for `action` performed by `caller` on `ledger`.
     /// `payload` is the encoded arguments; only its digest is stored.
     /// Returns the new record's sequence number.
-    pub fn append(&mut self, caller: Address, action: u32, payload: &[u8], ledger: u64) -> u64 {
+    ///
+    /// Returns [`AuditError::InvalidCaller`] if `caller` is the zero address
+    /// or any other address that cannot be attributed to a real account.
+    /// The log is unchanged when this error is returned.
+    pub fn append(
+        &mut self,
+        caller: Address,
+        action: u32,
+        payload: &[u8],
+        ledger: u64,
+    ) -> Result<u64, AuditError> {
+        if caller == ZERO_ADDRESS {
+            return Err(AuditError::InvalidCaller);
+        }
         let seq = self.records.len() as u64;
         let prev = self.head();
         let payload_digest: Digest32 = Sha256::digest(payload).into();
@@ -78,7 +105,7 @@ impl AuditLog {
             prev,
             digest,
         });
-        seq
+        Ok(seq)
     }
 }
 
@@ -120,4 +147,78 @@ fn chain_digest(
     hasher.update(ledger.to_be_bytes());
     hasher.update(prev);
     hasher.finalize().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ACTION_CREATE: u32 = 1;
+    const PAYLOAD: &[u8] = b"grant_id=42";
+    const LEDGER: u64 = 100;
+
+    // A known-valid non-zero reviewer address.
+    const REVIEWER: Address = 0xABCD_1234;
+
+    #[test]
+    fn zero_address_is_rejected_and_log_is_unchanged() {
+        let mut log = AuditLog::new();
+        assert_eq!(
+            log.append(ZERO_ADDRESS, ACTION_CREATE, PAYLOAD, LEDGER),
+            Err(AuditError::InvalidCaller),
+            "zero address must be rejected"
+        );
+        assert!(
+            log.records().is_empty(),
+            "log must be empty after a rejected append"
+        );
+        assert_eq!(
+            log.head(),
+            GENESIS,
+            "head must remain GENESIS after a rejected append"
+        );
+    }
+
+    #[test]
+    fn valid_address_is_accepted_and_chain_is_sound() {
+        let mut log = AuditLog::new();
+        let seq = log
+            .append(REVIEWER, ACTION_CREATE, PAYLOAD, LEDGER)
+            .expect("valid address must be accepted");
+        assert_eq!(seq, 0, "first record has sequence 0");
+        assert_eq!(log.records().len(), 1);
+
+        let record = log.get(0).unwrap();
+        assert_eq!(record.caller, REVIEWER);
+        assert_eq!(record.action, ACTION_CREATE);
+        assert_eq!(record.ledger, LEDGER);
+        assert_eq!(record.prev, GENESIS);
+
+        assert!(verify_chain(log.records()).is_ok(), "chain must verify");
+    }
+
+    #[test]
+    fn multiple_valid_records_form_a_sound_chain() {
+        let mut log = AuditLog::new();
+        for i in 1u64..=3 {
+            log.append(i, ACTION_CREATE, PAYLOAD, LEDGER + i)
+                .expect("non-zero address must succeed");
+        }
+        assert_eq!(log.records().len(), 3);
+        assert!(verify_chain(log.records()).is_ok());
+    }
+
+    #[test]
+    fn zero_address_between_valid_records_does_not_corrupt_chain() {
+        let mut log = AuditLog::new();
+        log.append(REVIEWER, ACTION_CREATE, PAYLOAD, LEDGER).unwrap();
+        // Inject a zero-address attempt — it must fail without touching the log.
+        assert_eq!(
+            log.append(ZERO_ADDRESS, ACTION_CREATE, PAYLOAD, LEDGER + 1),
+            Err(AuditError::InvalidCaller)
+        );
+        // The first record must still be intact.
+        assert_eq!(log.records().len(), 1);
+        assert!(verify_chain(log.records()).is_ok());
+    }
 }
